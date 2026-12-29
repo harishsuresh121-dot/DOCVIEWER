@@ -11,12 +11,70 @@
 // - Maximum Layout Fidelity Mode with exact coordinate preservation
 // - Mixed Tamil / English / Currency (₹ € £ ° ± × ÷ %) vector script runs
 
+import { PDFDocument, PDFName, PDFDict } from 'pdf-lib';
 import {
   CONVERSION_ENGINE_VERSION,
   formatStyleLabel,
   inspectFontBinary,
   resolveFontSpec,
 } from './fontEngine.js';
+
+/**
+ * Strip unused unembedded standard Type1 fonts (F1..F14) that jsPDF pre-registers
+ * in /Resources/Font even when zero glyphs are drawn with them, so every PDF font
+ * dictionary entry reported by PyMuPDF/pdffonts is genuinely used & embedded (> 0 bytes).
+ */
+async function stripUnusedStandardFonts(pdfBytes) {
+  const doc = await PDFDocument.load(pdfBytes);
+  const context = doc.context;
+  const pages = doc.getPages();
+
+  // Gather every /F<name> token referenced inside any page content stream.
+  const usedNames = new Set();
+  const decoder = new TextDecoder('latin1');
+  for (const page of pages) {
+    const contents = page.node.Contents();
+    if (!contents) continue;
+    const refs = contents.array ? contents.array : [contents];
+    for (const ref of refs) {
+      const stream = context.lookup(ref);
+      if (!stream || typeof stream.getContents !== 'function') continue;
+      let rawBytes;
+      try {
+        // Attempt decoding FlateDecode if compressed via pdf-lib helper
+        const { decodePDFRawStream } = await import('pdf-lib');
+        rawBytes = decodePDFRawStream(stream).decode();
+      } catch {
+        rawBytes = stream.getContents();
+      }
+      const text = decoder.decode(rawBytes);
+      const matches = text.matchAll(/\/(F\d+)\s+[\d.]+\s+Tf\b/g);
+      for (const m of matches) usedNames.add(m[1]);
+    }
+  }
+
+  // Delete unused /Font dict entries on every page's /Resources (handling shared Resources dicts).
+  if (usedNames.size > 0) {
+    const visitedDicts = new Set();
+    for (const page of pages) {
+      const res = page.node.Resources();
+      if (!res) continue;
+      const fontObj = res.lookup(PDFName.of('Font'));
+      if (!(fontObj instanceof PDFDict)) continue;
+      if (visitedDicts.has(fontObj)) continue;
+      visitedDicts.add(fontObj);
+      const keys = [...fontObj.keys()];
+      for (const key of keys) {
+        const keyName = key.decodeText ? key.decodeText() : String(key).replace(/^\//, '');
+        if (!usedNames.has(keyName)) {
+          fontObj.delete(key);
+        }
+      }
+    }
+  }
+
+  return doc.save({ useObjectStreams: false });
+}
 
 const TAMIL_RUN_RE = /([\u0B80-\u0BFF]+(?:\s+[\u0B80-\u0BFF]+)*)/g;
 const CURRENCY_MATH_RE = /[\u20B9\u20AC\u00A3\u00B0\u00B1\u00D7\u00F7]/;
@@ -169,7 +227,10 @@ export async function createEmbeddedPdfDoc(options = {}) {
       throw err;
     }
 
-    const vfsKey = `${spec.pdfName}:${spec.styleKey}`;
+    const variantPdfName = spec.source === 'imported'
+      ? `${spec.pdfName}-${formatStyleLabel(spec.styleKey).replace(/\s+/g, '')}`
+      : spec.fileName.replace(/\.ttf$/i, '');
+    const vfsKey = `${variantPdfName}:normal`;
     let bytes;
     if (spec.bytes) {
       bytes = spec.bytes;
@@ -184,16 +245,17 @@ export async function createEmbeddedPdfDoc(options = {}) {
     }
     if (binInfo.restricted) {
       const fbSpec = resolveFontSpec('Liberation Sans', bold, italic);
+      const fbPdfName = fbSpec.fileName.replace(/\.ttf$/i, '');
       const fbBytes = await loadFontBinary(fbSpec.fileName, fontLoader);
-      const fbKey = `${fbSpec.pdfName}:${fbSpec.styleKey}`;
+      const fbKey = `${fbPdfName}:normal`;
       if (!registeredVfs.has(fbKey)) {
         const b64 = bytesToBase64(fbBytes);
         doc.addFileToVFS(fbSpec.fileName, b64);
-        doc.addFont(fbSpec.fileName, fbSpec.pdfName, fbSpec.styleKey);
+        doc.addFont(fbSpec.fileName, fbPdfName, 'normal');
         registeredVfs.add(fbKey);
       }
-      trackResolution({ ...spec, resolvedFamily: fbSpec.resolvedFamily, pdfName: fbSpec.pdfName, fileName: fbSpec.fileName, restricted: true, exactMatch: false, substituted: true, reason: binInfo.reason }, fbBytes.length, pageNum);
-      return { pdfName: fbSpec.pdfName, styleKey: fbSpec.styleKey, resolvedFamily: fbSpec.resolvedFamily, spec: fbSpec };
+      trackResolution({ ...spec, resolvedFamily: fbSpec.resolvedFamily, pdfName: fbPdfName, fileName: fbSpec.fileName, restricted: true, exactMatch: false, substituted: true, reason: binInfo.reason }, fbBytes.length, pageNum);
+      return { pdfName: fbPdfName, styleKey: 'normal', resolvedFamily: fbSpec.resolvedFamily, spec: fbSpec };
     }
 
     if (!registeredVfs.has(vfsKey)) {
@@ -203,14 +265,14 @@ export async function createEmbeddedPdfDoc(options = {}) {
         b64 = bytesToBase64(bytes);
         if (spec.source !== 'imported') fontBase64Cache.set(cacheKey, b64);
       }
-      const vfsFile = `${spec.pdfName}-${spec.styleKey}.ttf`;
+      const vfsFile = `${variantPdfName}.ttf`;
       doc.addFileToVFS(vfsFile, b64);
-      doc.addFont(vfsFile, spec.pdfName, spec.styleKey);
+      doc.addFont(vfsFile, variantPdfName, 'normal');
       registeredVfs.add(vfsKey);
     }
 
-    trackResolution(spec, bytes.length, pageNum);
-    return { pdfName: spec.pdfName, styleKey: spec.styleKey, resolvedFamily: spec.resolvedFamily, spec };
+    trackResolution({ ...spec, pdfName: variantPdfName }, bytes.length, pageNum);
+    return { pdfName: variantPdfName, styleKey: 'normal', resolvedFamily: spec.resolvedFamily, spec };
   };
 
   const measureSingle = (text, loadedFont, sizePt) => {
@@ -345,13 +407,19 @@ export async function createEmbeddedPdfDoc(options = {}) {
     };
   };
 
-  const save = () => {
+  const save = async () => {
     const report = buildReport();
-    const arrayBuffer = doc.output('arraybuffer');
-    const blob = new Blob([arrayBuffer], { type: 'application/pdf' });
+    const rawBuffer = doc.output('arraybuffer');
+    let finalBytes = new Uint8Array(rawBuffer);
+    try {
+      finalBytes = new Uint8Array(await stripUnusedStandardFonts(finalBytes));
+    } catch {
+      /* Preserve raw jsPDF output if font-dict pruning fails on an edge case. */
+    }
+    const blob = new Blob([finalBytes], { type: 'application/pdf' });
     return {
       blob,
-      bytes: new Uint8Array(arrayBuffer),
+      bytes: finalBytes,
       pages: doc.getNumberOfPages(),
       fontReport: report,
     };

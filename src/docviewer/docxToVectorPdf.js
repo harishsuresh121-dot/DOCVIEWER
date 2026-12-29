@@ -458,7 +458,7 @@ export async function convertDocxToVectorPdf(data, progress = () => {}, options 
     }
   }
 
-  const saved = engine.save();
+  const saved = await engine.save();
   return {
     blob: saved.blob,
     bytes: saved.bytes,

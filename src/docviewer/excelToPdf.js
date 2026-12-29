@@ -215,7 +215,7 @@ export async function convertExcelToVectorPdf(data, options = {}) {
     }
   }
 
-  const saved = engine.save();
+  const saved = await engine.save();
   return {
     blob: saved.blob,
     bytes: saved.bytes,

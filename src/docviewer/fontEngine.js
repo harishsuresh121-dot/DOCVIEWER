@@ -6,7 +6,7 @@
 
 import JSZip from 'jszip';
 
-export const CONVERSION_ENGINE_VERSION = '2.0.0-embedded-ttf';
+export const CONVERSION_ENGINE_VERSION = '2.1.0-embedded-ttf-clean';
 
 export const KNOWN_FONTS = [
   'Arial',

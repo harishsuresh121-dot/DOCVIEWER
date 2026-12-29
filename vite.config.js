@@ -51,7 +51,11 @@ function supabaseCsp(origin, devServer = false) {
 export default defineConfig(({ mode, command }) => {
   const env = { ...loadEnv(mode, process.cwd(), ''), ...process.env };
   const feedback = readFeedbackConfig(env);
+  const buildId = `dv-${new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14)}`;
   return {
+    define: {
+      __DOCVIEWER_BUILD_ID__: JSON.stringify(buildId),
+    },
     plugins: [react(), supabaseCsp(feedback.configured ? feedback.url : '', command === 'serve'), offlineAssets()],
     server: { host: '127.0.0.1' },
     build: {

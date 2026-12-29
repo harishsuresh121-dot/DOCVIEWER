@@ -156,7 +156,7 @@ export async function vectorUnicodeTextToPdf(options = {}) {
     }
   }
 
-  const saved = engine.save();
+  const saved = await engine.save();
   saved.blob.__fontReport = saved.fontReport;
   return saved.blob;
 }

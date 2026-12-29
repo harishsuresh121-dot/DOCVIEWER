@@ -697,6 +697,7 @@ export default function SettingsScreen({
           </div>
           <dl className="dv-info-list">
             <div className="dv-info-row"><dt>Version</dt><dd>{APP_VERSION}</dd></div>
+            <div className="dv-info-row"><dt>Build</dt><dd>{typeof __DOCVIEWER_BUILD_ID__ !== 'undefined' ? __DOCVIEWER_BUILD_ID__ : 'local-dev'}</dd></div>
             <div className="dv-info-row"><dt>Developer</dt><dd>Harish</dd></div>
             <div className="dv-info-row"><dt>Storage</dt><dd>On this device only</dd></div>
             <div className="dv-info-row"><dt>Internet</dt><dd>Not required</dd></div>
