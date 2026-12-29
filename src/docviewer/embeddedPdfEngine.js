@@ -130,7 +130,7 @@ async function finalizePdfAndMeasureFonts(pdfBytes) {
   return { finalBytes: new Uint8Array(savedBytes), measuredFonts };
 }
 
-const TAMIL_RUN_RE = /([\u0B80-\u0BFF]+(?:\s+[\u0B80-\u0BFF]+)*)/g;
+const INDIC_SCRIPT_RUN_RE = /([\u0B80-\u0BFF]+(?:\s+[\u0B80-\u0BFF]+)*)|([\u0900-\u097F]+(?:\s+[\u0900-\u097F]+)*)|([\u0D00-\u0D7F]+(?:\s+[\u0D00-\u0D7F]+)*)|([\u0C00-\u0C7F]+(?:\s+[\u0C00-\u0C7F]+)*)|([\u0C80-\u0CFF]+(?:\s+[\u0C80-\u0CFF]+)*)/g;
 const CURRENCY_MATH_RE = /[\u20B9\u20AC\u00A3\u00B0\u00B1\u00D7\u00F7]/;
 
 const fontBase64Cache = new Map();
@@ -177,15 +177,19 @@ export function splitScriptRuns(text) {
   if (!str) return [];
   const runs = [];
   let last = 0;
-  for (const match of str.matchAll(TAMIL_RUN_RE)) {
+  for (const match of str.matchAll(INDIC_SCRIPT_RUN_RE)) {
     if (match.index > last) {
-      runs.push({ text: str.slice(last, match.index), tamil: false });
+      runs.push({ text: str.slice(last, match.index), tamil: false, scriptFont: '' });
     }
-    runs.push({ text: match[0], tamil: true });
+    if (match[1]) runs.push({ text: match[0], tamil: true, scriptFont: 'Noto Sans Tamil', hbScript: 'Taml' });
+    else if (match[2]) runs.push({ text: match[0], tamil: false, scriptFont: 'Noto Sans Devanagari', hbScript: 'Deva' });
+    else if (match[3]) runs.push({ text: match[0], tamil: false, scriptFont: 'Noto Sans Malayalam', hbScript: 'Mlym' });
+    else if (match[4]) runs.push({ text: match[0], tamil: false, scriptFont: 'Noto Sans Telugu', hbScript: 'Telu' });
+    else if (match[5]) runs.push({ text: match[0], tamil: false, scriptFont: 'Noto Sans Kannada', hbScript: 'Knda' });
     last = match.index + match[0].length;
   }
   if (last < str.length) {
-    runs.push({ text: str.slice(last), tamil: false });
+    runs.push({ text: str.slice(last), tamil: false, scriptFont: '' });
   }
   return runs;
 }
@@ -271,10 +275,10 @@ export async function createEmbeddedPdfDoc(options = {}) {
   };
 
   const ensureFont = async (requestedFamily = '', bold = false, italic = false, opts = {}) => {
-    const { isTamil = false, needsCurrency = false, pageNum = currentPageNumber } = opts;
-    const spec = resolveFontSpec(requestedFamily, bold, italic, { isTamil, needsCurrency });
+    const { isTamil = false, scriptFont = '', needsCurrency = false, pageNum = currentPageNumber } = opts;
+    const spec = resolveFontSpec(requestedFamily, bold, italic, { isTamil, scriptFont, needsCurrency });
 
-    if (fontMode === 'exact' && !spec.exactMatch && !isTamil && !needsCurrency) {
+    if (fontMode === 'exact' && !spec.exactMatch && !isTamil && !scriptFont && !needsCurrency) {
       const err = new Error(
         `Exact Font Mode paused: required font "${spec.requestedFamily} ${formatStyleLabel(spec.styleKey)}" is unavailable${spec.restricted ? ' (embedding restricted)' : ''}. Affected page: ${pageNum}.`,
       );
@@ -341,8 +345,8 @@ export async function createEmbeddedPdfDoc(options = {}) {
   const measureMixed = async (text, requestedFamily, bold, italic, sizePt) => {
     let total = 0;
     for (const run of splitScriptRuns(text)) {
-      const needsCurr = !run.tamil && CURRENCY_MATH_RE.test(run.text);
-      const lf = await ensureFont(requestedFamily, bold, italic, { isTamil: run.tamil, needsCurrency: needsCurr });
+      const needsCurr = !run.tamil && !run.scriptFont && CURRENCY_MATH_RE.test(run.text);
+      const lf = await ensureFont(requestedFamily, bold, italic, { isTamil: run.tamil, scriptFont: run.scriptFont, needsCurrency: needsCurr });
       total += measureSingle(run.text, lf, sizePt);
     }
     return total;
@@ -368,8 +372,8 @@ export async function createEmbeddedPdfDoc(options = {}) {
     let cursorX = x;
 
     for (const run of splitScriptRuns(str)) {
-      const needsCurr = !run.tamil && CURRENCY_MATH_RE.test(run.text);
-      const lf = await ensureFont(fontFamily, bold, italic, { isTamil: run.tamil, needsCurrency: needsCurr });
+      const needsCurr = !run.tamil && !run.scriptFont && CURRENCY_MATH_RE.test(run.text);
+      const lf = await ensureFont(fontFamily, bold, italic, { isTamil: run.tamil, scriptFont: run.scriptFont, needsCurrency: needsCurr });
       doc.setFont(lf.pdfName, lf.styleKey);
       doc.setFontSize(size);
       doc.text(run.text, cursorX, y);

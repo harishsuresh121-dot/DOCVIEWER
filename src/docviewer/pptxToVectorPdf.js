@@ -15,7 +15,7 @@ function parseXml(xmlString) {
   return new DOMParser().parseFromString(xmlString, 'application/xml');
 }
 
-const NON_TAMIL_COMPLEX_SCRIPT_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u0900-\u097F\u0980-\u09FF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F\u4E00-\u9FFF]/;
+const NON_TAMIL_COMPLEX_SCRIPT_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u0980-\u09FF\u4E00-\u9FFF]/;
 
 function readThemeFonts(zip) {
   const result = { major: '', minor: '' };

@@ -721,10 +721,11 @@ export default function SettingsScreen({
             <div className="dv-info-row"><dt>Excel Engine (SheetJS XLSX)</dt><dd style={{ color: '#32D583' }}>Available offline</dd></div>
             <div className="dv-info-row"><dt>PowerPoint Engine (Open XML + preview)</dt><dd style={{ color: '#32D583' }}>Available offline</dd></div>
             <div className="dv-info-row"><dt>Image Processing & Scanner</dt><dd style={{ color: '#32D583' }}>Available offline</dd></div>
-            <div className="dv-info-row"><dt>Bundled OFL Fonts (28 TTFs: Liberation Serif/Sans/Mono, Carlito, Caladea, Noto Sans/Tamil)</dt><dd style={{ color: '#32D583' }}>Available offline (~8.3 MB)</dd></div>
-            <div className="dv-info-row"><dt>English & Tamil OCR Models</dt><dd style={{ color: '#F59E0B' }}>Not bundled (requires local model)</dd></div>
+            <div className="dv-info-row"><dt>Bundled OFL Fonts (38 TTFs: Liberation, Carlito, Caladea, Noto Sans/Serif + Tamil/Hindi/Malayalam/Telugu/Kannada)</dt><dd style={{ color: '#32D583' }}>Available offline</dd></div>
+            <div className="dv-info-row"><dt>HarfBuzz Complex-Script Shaper (v1.6.4 WASM)</dt><dd style={{ color: '#32D583' }}>Bundled offline (444 KB)</dd></div>
+            <div className="dv-info-row"><dt>English & Tamil Offline OCR (Tesseract SIMD WASM + eng/tam)</dt><dd style={{ color: '#32D583' }}>Bundled offline (~10.8 MB)</dd></div>
           </dl>
-          <p className="dv-fineprint">Every core viewer, converter, PDF editor, Batch Convert queue, and Tamil/English PDF creator runs 100% locally on your device. No document ever leaves this device. Offline OCR requires bundling Tesseract WASM + traineddata models (~4–15 MB per language).</p>
+          <p className="dv-fineprint">Every core viewer, converter, PDF editor, Batch Convert queue, HarfBuzz Indic shaper, Tesseract English/Tamil OCR engine, and multilingual PDF creator is bundled locally for offline use. No document ever leaves this device.</p>
         </Sheet>
       )}
 

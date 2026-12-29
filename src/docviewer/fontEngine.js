@@ -41,6 +41,10 @@ export const KNOWN_FONTS = [
   'Noto Serif',
   'Noto Sans Tamil',
   'Noto Serif Tamil',
+  'Noto Sans Devanagari',
+  'Noto Sans Malayalam',
+  'Noto Sans Telugu',
+  'Noto Sans Kannada',
   'Latha',
   'Vijaya',
   'Nirmala UI',
@@ -192,6 +196,66 @@ export const BUNDLED_FONT_FILES = {
       bolditalic: 'NotoSerifTamil-Bold.ttf',
     },
   },
+  'noto sans devanagari': {
+    family: 'Noto Sans Devanagari',
+    pdfName: 'NotoSansDevanagari',
+    license: 'SIL OFL',
+    equivalentFor: 'Hindi / Devanagari Unicode',
+    files: {
+      normal: 'NotoSansDevanagari-Regular.ttf',
+      bold: 'NotoSansDevanagari-Bold.ttf',
+      italic: 'NotoSansDevanagari-Regular.ttf',
+      bolditalic: 'NotoSansDevanagari-Bold.ttf',
+    },
+  },
+  'noto sans malayalam': {
+    family: 'Noto Sans Malayalam',
+    pdfName: 'NotoSansMalayalam',
+    license: 'SIL OFL',
+    equivalentFor: 'Malayalam Unicode',
+    files: {
+      normal: 'NotoSansMalayalam-Regular.ttf',
+      bold: 'NotoSansMalayalam-Bold.ttf',
+      italic: 'NotoSansMalayalam-Regular.ttf',
+      bolditalic: 'NotoSansMalayalam-Bold.ttf',
+    },
+  },
+  'noto sans telugu': {
+    family: 'Noto Sans Telugu',
+    pdfName: 'NotoSansTelugu',
+    license: 'SIL OFL',
+    equivalentFor: 'Telugu Unicode',
+    files: {
+      normal: 'NotoSansTelugu-Regular.ttf',
+      bold: 'NotoSansTelugu-Bold.ttf',
+      italic: 'NotoSansTelugu-Regular.ttf',
+      bolditalic: 'NotoSansTelugu-Bold.ttf',
+    },
+  },
+  'noto sans kannada': {
+    family: 'Noto Sans Kannada',
+    pdfName: 'NotoSansKannada',
+    license: 'SIL OFL',
+    equivalentFor: 'Kannada Unicode',
+    files: {
+      normal: 'NotoSansKannada-Regular.ttf',
+      bold: 'NotoSansKannada-Bold.ttf',
+      italic: 'NotoSansKannada-Regular.ttf',
+      bolditalic: 'NotoSansKannada-Bold.ttf',
+    },
+  },
+  'noto serif': {
+    family: 'Noto Serif',
+    pdfName: 'NotoSerif',
+    license: 'SIL OFL',
+    equivalentFor: 'Unicode Serif',
+    files: {
+      normal: 'NotoSerif-Regular.ttf',
+      bold: 'NotoSerif-Bold.ttf',
+      italic: 'NotoSerif-Regular.ttf',
+      bolditalic: 'NotoSerif-Bold.ttf',
+    },
+  },
 };
 
 export const BUNDLED_FONT_CATALOG = [
@@ -203,6 +267,11 @@ export const BUNDLED_FONT_CATALOG = [
   { family: 'Noto Sans', license: 'SIL OFL', equivalentFor: 'Unicode Latin & Currency (₹)', variants: 'Regular, Bold, Italic, Bold Italic', files: ['NotoSans-Regular.ttf', 'NotoSans-Bold.ttf', 'NotoSans-Italic.ttf', 'NotoSans-BoldItalic.ttf'] },
   { family: 'Noto Sans Tamil', license: 'SIL OFL', equivalentFor: 'Tamil Unicode', variants: 'Regular, Bold', files: ['NotoSansTamil-Regular.ttf', 'NotoSansTamil-Bold.ttf'] },
   { family: 'Noto Serif Tamil', license: 'SIL OFL', equivalentFor: 'Tamil Serif Unicode', variants: 'Regular, Bold', files: ['NotoSerifTamil-Regular.ttf', 'NotoSerifTamil-Bold.ttf'] },
+  { family: 'Noto Sans Devanagari', license: 'SIL OFL', equivalentFor: 'Hindi / Devanagari', variants: 'Regular, Bold', files: ['NotoSansDevanagari-Regular.ttf', 'NotoSansDevanagari-Bold.ttf'] },
+  { family: 'Noto Sans Malayalam', license: 'SIL OFL', equivalentFor: 'Malayalam Unicode', variants: 'Regular, Bold', files: ['NotoSansMalayalam-Regular.ttf', 'NotoSansMalayalam-Bold.ttf'] },
+  { family: 'Noto Sans Telugu', license: 'SIL OFL', equivalentFor: 'Telugu Unicode', variants: 'Regular, Bold', files: ['NotoSansTelugu-Regular.ttf', 'NotoSansTelugu-Bold.ttf'] },
+  { family: 'Noto Sans Kannada', license: 'SIL OFL', equivalentFor: 'Kannada Unicode', variants: 'Regular, Bold', files: ['NotoSansKannada-Regular.ttf', 'NotoSansKannada-Bold.ttf'] },
+  { family: 'Noto Serif', license: 'SIL OFL', equivalentFor: 'Unicode Serif', variants: 'Regular, Bold', files: ['NotoSerif-Regular.ttf', 'NotoSerif-Bold.ttf'] },
   { family: 'Manrope', license: 'SIL OFL', equivalentFor: 'App UI only (never used for documents)', variants: 'Variable', files: ['manrope-latin.woff2', 'manrope-latin-ext.woff2'] },
 ];
 
@@ -602,10 +671,32 @@ export function getImportedFonts() {
  * is an exact match, restricted, or substituted.
  */
 export function resolveFontSpec(requestedFamily = '', bold = false, italic = false, opts = {}) {
-  const { isTamil = false, needsCurrency = false } = opts;
-  const cleanReq = normalizeFontName(requestedFamily) || (isTamil ? 'Noto Sans Tamil' : 'Times New Roman');
+  const { isTamil = false, scriptFont = '', needsCurrency = false } = opts;
+  const cleanReq = normalizeFontName(requestedFamily) || (scriptFont || (isTamil ? 'Noto Sans Tamil' : 'Times New Roman'));
   const reqKey = cleanReq.toLowerCase();
   const style = normalizeFontStyle(bold, italic);
+
+  if (scriptFont) {
+    const entry = BUNDLED_FONT_FILES[scriptFont.toLowerCase()];
+    if (entry) {
+      const exactMatch = reqKey === entry.family.toLowerCase();
+      return {
+        requestedFamily: cleanReq,
+        requestedWeight: bold ? 'bold' : 'normal',
+        requestedStyle: italic ? 'italic' : 'normal',
+        styleKey: style,
+        resolvedFamily: entry.family,
+        pdfName: entry.pdfName,
+        fileName: entry.files[style] || entry.files.normal,
+        source: 'bundled',
+        exactMatch,
+        substituted: !exactMatch,
+        restricted: false,
+        reason: exactMatch ? `Bundled offline ${entry.family} font.` : `Original font unavailable. ${entry.family} is available as a compatible replacement. Import the original font or switch to Compatible Mode to continue.`,
+        bytes: null,
+      };
+    }
+  }
 
   if (isTamil) {
     const useSerif = /serif/i.test(reqKey);

@@ -19,8 +19,9 @@ const emuToPt = (val, fallback = 0) => {
   return Number.isFinite(n) ? n / 12700 : fallback;
 };
 
-// Complex RTL/Indic scripts other than Tamil still require DOM shaping if present.
-const NON_TAMIL_COMPLEX_SCRIPT_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u0900-\u097F\u0980-\u09FF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F\u4E00-\u9FFF]/;
+// All 5 bundled Indic scripts (Tamil, Hindi/Devanagari, Malayalam, Telugu, Kannada)
+// are embedded natively via embeddedPdfEngine.js. Only CJK/Arabic still fall back.
+const NON_TAMIL_COMPLEX_SCRIPT_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\u0980-\u09FF\u4E00-\u9FFF]/;
 
 /** Check if text contains characters outside WinAnsi encoding (kept exported for compatibility). */
 export function hasNonWinAnsi(text = '') {
