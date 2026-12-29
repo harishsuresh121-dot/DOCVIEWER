@@ -13,8 +13,6 @@ import {
   ChevronRight,
   Palette,
   Check,
-  LockKeyhole,
-  Fingerprint,
   Eye,
   Type,
   HardDrive,
@@ -38,17 +36,8 @@ import { Sheet } from './Sheets';
 import {
   ACCENTS,
   FONT_SIZES,
-  biometricSupported,
-  clearAppLock,
-  clearBiometric,
-  getBiometricStatus,
   getPrefs,
-  hasAppLock,
-  hasBiometric,
-  registerBiometric,
   resetZoomPrefs,
-  setAppLock,
-  verifyAppLock,
 } from './prefs';
 import { BUNDLED_FONT_CATALOG, getImportedFonts, importLocalFont, removeImportedFont } from './fontEngine';
 import appPackage from '../../package.json';
@@ -114,38 +103,8 @@ export default function SettingsScreen({
   const fontSizeLabel = (FONT_SIZES[prefs.fontSize] || FONT_SIZES.default).label;
 
   const [sheet, setSheet] = useState(null);
-  const [lockOn, setLockOn] = useState(() => hasAppLock());
-  const [bioOn, setBioOn] = useState(() => hasBiometric());
-  const [bioSupported, setBioSupported] = useState(false);
-  const [bioStatus, setBioStatus] = useState(null);
-  const [currentPin, setCurrentPin] = useState('');
-  const [newPin, setNewPin] = useState('');
-  const [confirmPin, setConfirmPin] = useState('');
-  const [pinError, setPinError] = useState('');
-  const [pinBusy, setPinBusy] = useState(false);
-  const [bioBusy, setBioBusy] = useState(false);
-  const [bioError, setBioError] = useState('');
   const [clearing, setClearing] = useState(false);
   const [importedFontsVersion, setImportedFontsVersion] = useState(0);
-
-  const refreshBiometricStatus = async () => {
-    const status = await getBiometricStatus();
-    setBioStatus(status);
-    setBioSupported(status.supported);
-    return status;
-  };
-
-  useEffect(() => {
-    let alive = true;
-    getBiometricStatus().then((status) => {
-      if (!alive) return;
-      setBioStatus(status);
-      setBioSupported(status.supported);
-    });
-    return () => {
-      alive = false;
-    };
-  }, []);
 
   const progressBytes = storageBytes + trash.reduce((sum, item) => sum + (item.size || 0), 0);
   const quota = storageInfo?.quota || 0;
@@ -154,90 +113,6 @@ export default function SettingsScreen({
   const storageText = quota > 0
     ? `${formatBytesShort(used)} of ${formatBytesShort(quota)} used`
     : `${formatBytesShort(progressBytes)} stored on this device`;
-
-  function openLockSheet() {
-    setCurrentPin('');
-    setNewPin('');
-    setConfirmPin('');
-    setPinError('');
-    setSheet('appLock');
-  }
-
-  async function savePin() {
-    if (pinBusy) return;
-    setPinError('');
-    if (lockOn) {
-      if (!currentPin.trim()) {
-        setPinError('Enter your current PIN.');
-        return;
-      }
-      const ok = await verifyAppLock(currentPin.trim());
-      if (!ok) {
-        setPinError('Current PIN is incorrect.');
-        return;
-      }
-    }
-    if (!/^\d{4,8}$/.test(newPin)) {
-      setPinError('Choose a 4 to 8 digit PIN.');
-      return;
-    }
-    if (newPin !== confirmPin) {
-      setPinError('The new PIN entries do not match.');
-      return;
-    }
-    setPinBusy(true);
-    try {
-      await setAppLock(newPin);
-      setLockOn(true);
-      setSheet(null);
-      notify?.(lockOn ? 'App Lock PIN updated.' : 'App Lock turned on.');
-    } catch {
-      setPinError('Could not save the PIN on this device.');
-    } finally {
-      setPinBusy(false);
-    }
-  }
-
-  async function disablePin() {
-    if (pinBusy) return;
-    setPinError('');
-    if (!currentPin.trim()) {
-      setPinError('Enter your current PIN to turn off App Lock.');
-      return;
-    }
-    setPinBusy(true);
-    const ok = await verifyAppLock(currentPin.trim());
-    setPinBusy(false);
-    if (!ok) {
-      setPinError('Current PIN is incorrect.');
-      return;
-    }
-    clearAppLock();
-    setLockOn(false);
-    setSheet(null);
-    notify?.('App Lock turned off.');
-  }
-
-  async function toggleBiometric() {
-    if (bioBusy) return;
-    setBioError('');
-    setBioBusy(true);
-    try {
-      if (bioOn) {
-        clearBiometric();
-        setBioOn(false);
-        notify?.('Biometric unlock turned off.');
-      } else {
-        await registerBiometric();
-        setBioOn(true);
-        notify?.('Biometric unlock turned on.');
-      }
-    } catch (error) {
-      setBioError(error?.message || 'Biometric setup could not be completed on this device.');
-    } finally {
-      setBioBusy(false);
-    }
-  }
 
   async function clearCacheNow() {
     if (clearing) return;
@@ -331,32 +206,8 @@ export default function SettingsScreen({
           />
         </div>
 
-        <h2 className="dv-group-label">PRIVACY AND SECURITY</h2>
+        <h2 className="dv-group-label">PRIVACY</h2>
         <div className="dv-settings-group">
-          <Row
-            Icon={LockKeyhole}
-            title="App Lock"
-            subtitle={lockOn ? 'On · PIN required to open DOCVIEWER' : 'Off · use a local PIN to protect your library'}
-            onClick={openLockSheet}
-            chevron
-          />
-          <Row
-            Icon={Fingerprint}
-            title="Biometric Authentication"
-            subtitle={bioOn
-              ? 'On · fingerprint, face or screen lock'
-              : bioSupported
-                ? 'Off · use fingerprint, face or screen lock'
-                : (bioStatus?.source === 'web'
-                    ? 'Tap for details · use APK on Android'
-                    : 'Tap to check fingerprint or screen lock')}
-            onClick={() => {
-              setBioError('');
-              refreshBiometricStatus();
-              setSheet('biometric');
-            }}
-            chevron
-          />
           <Row Icon={Eye} title="Privacy Controls" subtitle="Thumbnails, reading position and haptics" onClick={() => setSheet('privacy')} chevron />
         </div>
 
@@ -427,89 +278,6 @@ export default function SettingsScreen({
         </Sheet>
       )}
 
-      {sheet === 'appLock' && (
-        <Sheet
-          title="App Lock"
-          subtitle="Your PIN is hashed and stored only on this device."
-          onClose={() => !pinBusy && setSheet(null)}
-          footer={
-            <button type="button" className="dv-primary" disabled={pinBusy || !newPin || !confirmPin} onClick={savePin}>
-              {pinBusy ? 'Saving…' : lockOn ? 'Update PIN' : 'Turn On App Lock'}
-            </button>
-          }
-        >
-          {lockOn && (
-            <label className="dv-field">
-              <span>Current PIN</span>
-              <input
-                autoFocus
-                type="password"
-                inputMode="numeric"
-                maxLength={8}
-                value={currentPin}
-                onChange={(event) => setCurrentPin(event.target.value.replace(/[^0-9]/g, ''))}
-              />
-            </label>
-          )}
-          <label className="dv-field">
-            <span>{lockOn ? 'New PIN (4–8 digits)' : 'Choose a PIN (4–8 digits)'}</span>
-            <input
-              autoFocus={!lockOn}
-              type="password"
-              inputMode="numeric"
-              maxLength={8}
-              value={newPin}
-              onChange={(event) => setNewPin(event.target.value.replace(/[^0-9]/g, ''))}
-            />
-          </label>
-          <label className="dv-field">
-            <span>Confirm new PIN</span>
-            <input
-              type="password"
-              inputMode="numeric"
-              maxLength={8}
-              value={confirmPin}
-              onChange={(event) => setConfirmPin(event.target.value.replace(/[^0-9]/g, ''))}
-            />
-          </label>
-          {pinError && <p className="dv-tool-error" role="alert">{pinError}</p>}
-          {lockOn && (
-            <button type="button" className="dv-secondary dv-lock-off" disabled={pinBusy} onClick={disablePin}>
-              Turn Off App Lock
-            </button>
-          )}
-          <p className="dv-fineprint">There is no cloud account and no PIN recovery. If you forget your PIN, clearing app data resets the lock and removes local documents.</p>
-        </Sheet>
-      )}
-
-      {sheet === 'biometric' && (
-        <Sheet title="Biometric Authentication" subtitle="Use your device’s fingerprint, face unlock, or screen lock." onClose={() => !bioBusy && setSheet(null)}>
-          <div className="dv-security-hero">
-            <span className="dv-security-glyph"><Fingerprint size={30} strokeWidth={1.7} /></span>
-            <p>
-              {bioOn
-                ? 'Biometric unlock is active on this device. Your fingerprint or face data never leaves the device and is never seen by DOCVIEWER.'
-                : bioSupported
-                  ? (bioStatus?.reason || 'Enable device biometrics to unlock DOCVIEWER without typing your PIN. Setup uses your device’s secure biometric prompt.')
-                  : (bioStatus?.reason || 'This device or browser does not expose a platform biometric authenticator to the app.')}
-            </p>
-          </div>
-          {bioError && <p className="dv-tool-error" role="alert">{bioError}</p>}
-          {bioSupported || bioOn ? (
-            <button type="button" className={`dv-primary ${bioOn ? 'dv-secondary' : ''}`} disabled={bioBusy} onClick={toggleBiometric}>
-              {bioBusy ? 'Waiting for device…' : bioOn ? 'Turn Off Biometric Unlock' : 'Enable Biometric Unlock'}
-            </button>
-          ) : (
-            <button type="button" className="dv-secondary" disabled={bioBusy} onClick={refreshBiometricStatus}>
-              Check Again
-            </button>
-          )}
-          {!bioSupported && !bioOn && (
-            <p className="dv-fineprint">On Android, make sure a fingerprint, face unlock, or screen lock (PIN/pattern) is enrolled in your phone Settings, and install the latest docviewer.apk. You can also protect DOCVIEWER with a local PIN under App Lock.</p>
-          )}
-        </Sheet>
-      )}
-
       {sheet === 'privacy' && (
         <Sheet title="Privacy Controls" subtitle="Your files and tools work fully offline. Only feedback uses the internet, and only when you send it." onClose={() => setSheet(null)}>
           <div className="dv-privacy-facts">
@@ -558,7 +326,7 @@ export default function SettingsScreen({
             <li><Sparkles size={17} /><span><strong>Refreshed home dashboard</strong>Permanent search, quick actions, compact categories and recent documents with reading progress.</span></li>
             <li><Shield size={17} /><span><strong>Redesigned tools &amp; recent</strong>Searchable tool catalog, list/grid views, type filters, sorting, long-press multi-select and bulk actions.</span></li>
             <li><Type size={17} /><span><strong>Personal appearance</strong>Accent colours, font size, theme and app icon choices are saved on this device.</span></li>
-            <li><LockKeyhole size={17} /><span><strong>Privacy controls</strong>Optional local PIN app lock, device biometrics where supported, and on-device preview preferences.</span></li>
+            <li><Eye size={17} /><span><strong>Privacy controls</strong>On-device thumbnail, reading position and haptic preferences.</span></li>
             <li><RefreshCw size={17} /><span><strong>Safer file handling</strong>Confirmation dialogs for permanent deletion, undo for Recycle Bin moves, and clear cache without touching documents.</span></li>
             <li><MessageSquare size={17} /><span><strong>Feedback that sends</strong>Feedback and feature ideas go to the developer’s Supabase project. If you are offline, they wait on this device and send automatically when you reconnect.</span></li>
           </ul>

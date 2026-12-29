@@ -7,7 +7,6 @@ import SettingsScreen from './SettingsScreen';
 import ToolsScreen from './ToolsScreen';
 import PermissionScreen from './PermissionScreen';
 import ViewerModal from './ViewerModal';
-import LockScreen from './LockScreen';
 import {
   ConfirmDialog,
   CreatePdfSheet,
@@ -40,7 +39,7 @@ import {
 import { imagesToPdf, textToPdf } from './pdfTools';
 import { getLang, useI18n } from './i18n';
 import AppLogo, { APP_LOGOS, DEFAULT_APP_LOGO } from './AppLogo';
-import { applyAppearance, getPrefs, isLockEnabled, recordToolUsage, savePrefs, haptic } from './prefs';
+import { applyAppearance, getPrefs, recordToolUsage, savePrefs, haptic } from './prefs';
 import { flushFeedbackOutbox } from './feedback';
 import { clearThumbnailCache, dropThumbnail } from './thumbnails';
 import './docviewer.css';
@@ -135,7 +134,6 @@ export default function App() {
   const [newFolderBusy, setNewFolderBusy] = useState(false);
   const [storageOpen, setStorageOpen] = useState(false);
   const [storageInfo, setStorageInfo] = useState(null);
-  const [locked, setLocked] = useState(() => isLockEnabled());
   const [banner, setBanner] = useState(() => localStorage.getItem('docviewer-banner') !== '0');
   const [theme, setTheme] = useState(() => localStorage.getItem('docviewer-theme') || 'dark');
   const [resolvedTheme, setResolvedTheme] = useState(() => document.documentElement.dataset.dvTheme || 'dark');
@@ -333,14 +331,6 @@ export default function App() {
       link.type = 'image/png';
     });
   }, [appLogo]);
-
-  useEffect(() => {
-    const onVisibility = () => {
-      if (document.hidden && isLockEnabled()) setLocked(true);
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, []);
 
   useEffect(
     () => () => {
@@ -1400,16 +1390,6 @@ export default function App() {
         </Sheet>
       )}
       {dialog}
-
-      {locked && !showSplash && (
-        <LockScreen
-          appLogo={appLogo}
-          onUnlock={() => {
-            setLocked(false);
-            haptic(12);
-          }}
-        />
-      )}
 
       {busy && (
         <div className="dv-busy" role="status">
