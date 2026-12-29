@@ -5,8 +5,13 @@
 // availability — with ZERO external network calls.
 
 import JSZip from 'jszip';
+import {
+  savePersistedFont,
+  loadPersistedFonts,
+  deletePersistedFont,
+} from './fontStorage.js';
 
-export const CONVERSION_ENGINE_VERSION = '2.1.0-embedded-ttf-clean';
+export const CONVERSION_ENGINE_VERSION = '2.2.0-exact-subset-metrics';
 
 export const KNOWN_FONTS = [
   'Arial',
@@ -37,6 +42,7 @@ export const KNOWN_FONTS = [
   'Noto Sans Tamil',
   'Noto Serif Tamil',
   'Latha',
+  'Vijaya',
   'Nirmala UI',
 ];
 
@@ -69,6 +75,7 @@ const FALLBACK_CHAINS = {
   'noto sans tamil': ['Noto Sans Tamil'],
   'noto serif tamil': ['Noto Serif Tamil', 'Noto Sans Tamil'],
   latha: ['Latha', 'Noto Sans Tamil'],
+  vijaya: ['Vijaya', 'Noto Sans Tamil'],
   'nirmala ui': ['Nirmala UI', 'Noto Sans Tamil', 'Noto Sans'],
   'liberation sans': ['Liberation Sans'],
   'liberation serif': ['Liberation Serif'],
@@ -260,9 +267,48 @@ export function hasNonLatin1(text = '') {
   return /[^\u0000-\u00FF]/.test(String(text || ''));
 }
 
+function readNameTable(view, bytes, tableOffset, tableLength) {
+  const names = {};
+  if (tableOffset + 6 > bytes.length || tableLength < 6) return names;
+  const count = view.getUint16(tableOffset + 2, false);
+  const stringOffset = tableOffset + view.getUint16(tableOffset + 4, false);
+  for (let i = 0; i < count; i++) {
+    const rec = tableOffset + 6 + i * 12;
+    if (rec + 12 > bytes.length) break;
+    const platformId = view.getUint16(rec, false);
+    const nameId = view.getUint16(rec + 6, false);
+    const length = view.getUint16(rec + 8, false);
+    const offset = stringOffset + view.getUint16(rec + 10, false);
+    if (![1, 2, 4, 6, 16, 17].includes(nameId)) continue;
+    if (offset + length > bytes.length) continue;
+    const slice = bytes.subarray(offset, offset + length);
+    let value = '';
+    try {
+      if (platformId === 3 || platformId === 0) {
+        // UTF-16BE
+        let s = '';
+        for (let j = 0; j + 1 < slice.length; j += 2) {
+          s += String.fromCharCode((slice[j] << 8) | slice[j + 1]);
+        }
+        value = s;
+      } else {
+        value = new TextDecoder('latin1').decode(slice);
+      }
+    } catch {
+      continue;
+    }
+    value = value.replace(/\0/g, '').trim();
+    if (!value) continue;
+    // Prefer Windows Unicode (platformId 3) over MacRoman when already populated.
+    if (!names[nameId] || platformId === 3) names[nameId] = value;
+  }
+  return names;
+}
+
 /**
- * Inspect raw TrueType/OpenType binary header & OS/2 fsType embedding permissions.
- * Returns { valid, format, fsType, restricted, reason }.
+ * Inspect raw TrueType/OpenType binary header, internal `name` table (family,
+ * subfamily, full name, PostScript name), and OS/2 table (weight, italic, fsType
+ * embedding permissions).
  */
 export function inspectFontBinary(input) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input || []);
@@ -282,28 +328,56 @@ export function inspectFontBinary(input) {
   }
 
   let fsType = null;
+  let weightClass = 400;
+  let isBold = false;
+  let isItalic = false;
+  let internalNames = {};
+
   if (format === 'ttf' || format === 'otf') {
     const numTables = view.getUint16(4, false);
     for (let i = 0; i < numTables; i++) {
       const off = 12 + i * 16;
       if (off + 16 > bytes.length) break;
       const tag = String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
-      if (tag === 'OS/2') {
-        const tableOffset = view.getUint32(off + 8, false);
-        const tableLength = view.getUint32(off + 12, false);
-        if (tableOffset + 10 <= bytes.length && tableLength >= 10) {
-          fsType = view.getUint16(tableOffset + 8, false);
+      const tableOffset = view.getUint32(off + 8, false);
+      const tableLength = view.getUint32(off + 12, false);
+      if (tag === 'OS/2' && tableOffset + 10 <= bytes.length && tableLength >= 10) {
+        weightClass = view.getUint16(tableOffset + 4, false) || 400;
+        fsType = view.getUint16(tableOffset + 8, false);
+        if (tableOffset + 64 <= bytes.length && tableLength >= 64) {
+          const fsSelection = view.getUint16(tableOffset + 62, false);
+          isItalic = (fsSelection & 0x0001) !== 0;
+          isBold = (fsSelection & 0x0020) !== 0 || weightClass >= 600;
+        } else {
+          isBold = weightClass >= 600;
         }
-        break;
+      } else if (tag === 'name') {
+        internalNames = readNameTable(view, bytes, tableOffset, tableLength);
       }
     }
   }
+
+  const familyName = internalNames[16] || internalNames[1] || '';
+  const subfamily = internalNames[17] || internalNames[2] || '';
+  const postScriptName = internalNames[6] || '';
+  const subLower = subfamily.toLowerCase();
+  if (/bold/.test(subLower)) isBold = true;
+  if (/italic|oblique/.test(subLower)) isItalic = true;
+  const detectedStyle = normalizeFontStyle(isBold, isItalic);
+
   // OpenType spec: bit 1 (0x0002) = Restricted License embedding (must NOT embed).
   const restricted = fsType !== null && (fsType & 0x0002) !== 0 && (fsType & 0x000C) === 0;
   return {
     valid: true,
     format,
     fsType,
+    weightClass,
+    isBold,
+    isItalic,
+    detectedStyle,
+    familyName,
+    subfamily,
+    postScriptName,
     restricted,
     reason: restricted
       ? `Restricted License embedding (OS/2 fsType=${fsType}). Unauthorized embedding is blocked.`
@@ -317,7 +391,7 @@ export function getRecommendedFallback(fontName = '') {
   if (FALLBACK_CHAINS[key]) return FALLBACK_CHAINS[key];
   if (/mono|consolas|courier|code/i.test(key)) return ['Liberation Mono'];
   if (/tamil.*serif|serif.*tamil/i.test(key)) return ['Noto Serif Tamil', 'Noto Sans Tamil'];
-  if (/tamil|latha/i.test(key)) return ['Noto Sans Tamil'];
+  if (/tamil|latha|vijaya/i.test(key)) return ['Noto Sans Tamil'];
   if (/cambria|georgia|garamond|palatino/i.test(key)) return ['Caladea', 'Liberation Serif'];
   if (/times|serif/i.test(key)) return ['Liberation Serif', 'Caladea'];
   if (/calibri|aptos|segoe/i.test(key)) return ['Carlito', 'Noto Sans'];
@@ -366,48 +440,133 @@ export function getUserFontRecord(fontName = '', style = 'normal') {
   };
 }
 
-/** Register an in-memory font binary directly (used by UI import & automated tests). */
+/** Register an in-memory font binary directly (used by UI import, hydration & automated tests). */
 export function registerImportedFontBytes(familyName, inputBytes, options = {}) {
-  const { style = 'normal', fileName = `${familyName}.ttf` } = options;
+  const { style: styleOverride = '', fileName = `${familyName}.ttf` } = options;
   const bytes = inputBytes instanceof Uint8Array ? inputBytes : new Uint8Array(inputBytes);
   const info = inspectFontBinary(bytes);
   if (!info.valid) throw new Error(info.reason);
-  const clean = normalizeFontName(familyName) || familyName.trim();
-  const key = clean.toLowerCase();
-  const existing = userFonts.get(key) || { name: clean, variants: {}, restricted: false };
-  existing.variants[style] = { bytes, fsType: info.fsType, restricted: info.restricted, format: info.format, fileName };
-  if (info.restricted) existing.restricted = true;
+  const resolvedFamily = normalizeFontName(familyName || info.familyName) || info.familyName || 'ImportedFont';
+  const style = styleOverride || info.detectedStyle || 'normal';
+  const key = resolvedFamily.toLowerCase();
+  const existing = userFonts.get(key) || { name: resolvedFamily, variants: {}, restricted: false };
+  const duplicate = Boolean(existing.variants[style]);
+  existing.variants[style] = {
+    bytes,
+    fsType: info.fsType,
+    restricted: info.restricted,
+    format: info.format,
+    fileName,
+    size: bytes.length,
+    postScriptName: info.postScriptName || '',
+    subfamily: info.subfamily || formatStyleLabel(style),
+  };
+  existing.restricted = Object.values(existing.variants).some((v) => v.restricted);
   userFonts.set(key, existing);
-  return { family: clean, style, ...info, size: bytes.length };
+  return {
+    id: `${key}::${style}`,
+    family: resolvedFamily,
+    style,
+    duplicate,
+    ...info,
+    size: bytes.length,
+  };
 }
 
 export function clearImportedFonts() {
   userFonts.clear();
 }
 
-/** Import a local font file (.ttf, .otf) into BOTH the embedder binary registry and browser FontFaceSet. */
+/** Remove an imported font variant (from both memory and IndexedDB). */
+export async function removeImportedFont(familyName, style = null) {
+  const key = normalizeFontName(familyName).toLowerCase();
+  const entry = userFonts.get(key);
+  if (!entry) return false;
+  if (style) {
+    delete entry.variants[style];
+    await deletePersistedFont(`${key}::${style}`).catch(() => {});
+    if (!Object.keys(entry.variants).length) {
+      userFonts.delete(key);
+    } else {
+      entry.restricted = Object.values(entry.variants).some((v) => v.restricted);
+    }
+  } else {
+    for (const st of Object.keys(entry.variants)) {
+      await deletePersistedFont(`${key}::${st}`).catch(() => {});
+    }
+    userFonts.delete(key);
+  }
+  return true;
+}
+
+/** Load persisted user-imported fonts from IndexedDB into memory + FontFaceSet. */
+export async function hydrateImportedFonts() {
+  const saved = await loadPersistedFonts().catch(() => []);
+  let loaded = 0;
+  for (const rec of saved) {
+    try {
+      const bytes = rec.bytes instanceof Uint8Array ? rec.bytes : new Uint8Array(rec.bytes);
+      const reg = registerImportedFontBytes(rec.family, bytes, {
+        style: rec.style,
+        fileName: rec.fileName || `${rec.family}.ttf`,
+      });
+      if (typeof FontFace !== 'undefined' && typeof document !== 'undefined' && document.fonts) {
+        try {
+          const face = new FontFace(reg.family, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+          await face.load();
+          document.fonts.add(face);
+        } catch {
+          /* Binary registry still works for PDF embedding. */
+        }
+      }
+      loaded += 1;
+    } catch {
+      /* Skip corrupted entry defensively. */
+    }
+  }
+  return loaded;
+}
+
+/** Import a local font file (.ttf, .otf, .woff2, .ttc) into BOTH persistent IndexedDB, binary registry & FontFaceSet. */
 export async function importLocalFont(file, familyOverride = '') {
   if (!file) throw new Error('No font file selected.');
   const ext = (file.name || '').split('.').pop()?.toLowerCase();
-  if (!['ttf', 'otf', 'woff', 'woff2'].includes(ext)) {
-    throw new Error('Unsupported font format. Use TTF, OTF, WOFF or WOFF2.');
+  if (!['ttf', 'otf', 'woff', 'woff2', 'ttc'].includes(ext)) {
+    throw new Error('Unsupported font format. Use TTF, OTF, WOFF2, or TTC.');
   }
-  const rawName = (familyOverride || file.name.replace(/\.[^.]+$/, '')).replace(/["']/g, '').trim();
-  const style = /bold.*italic|bolditalic/i.test(rawName)
-    ? 'bolditalic'
-    : /bold/i.test(rawName)
-      ? 'bold'
-      : /italic|oblique/i.test(rawName)
-        ? 'italic'
-        : 'normal';
-  const family = normalizeFontName(rawName) || rawName;
   const data = await file.arrayBuffer();
   const bytes = new Uint8Array(data);
-  const registered = registerImportedFontBytes(family, bytes, { style, fileName: file.name });
+  const info = inspectFontBinary(bytes);
+  if (!info.valid) throw new Error(info.reason);
+
+  const fallbackName = file.name.replace(/\.[^.]+$/, '').replace(/["']/g, '').trim();
+  const chosenFamily = familyOverride || info.familyName || fallbackName;
+  const styleFromName = /bold.*italic|bolditalic/i.test(fallbackName)
+    ? 'bolditalic'
+    : /bold/i.test(fallbackName)
+      ? 'bold'
+      : /italic|oblique/i.test(fallbackName)
+        ? 'italic'
+        : '';
+  const style = styleFromName || info.detectedStyle || 'normal';
+  const registered = registerImportedFontBytes(chosenFamily, bytes, { style, fileName: file.name });
+
+  await savePersistedFont({
+    id: registered.id,
+    family: registered.family,
+    style: registered.style,
+    fileName: file.name,
+    bytes: bytes.slice(0).buffer,
+    size: bytes.length,
+    fsType: registered.fsType,
+    restricted: registered.restricted,
+    format: registered.format,
+    updatedAt: Date.now(),
+  }).catch(() => {});
 
   if (typeof FontFace !== 'undefined' && typeof document !== 'undefined' && document.fonts) {
     try {
-      const face = new FontFace(family, data.slice(0));
+      const face = new FontFace(registered.family, data.slice(0));
       await face.load();
       document.fonts.add(face);
     } catch {
@@ -422,6 +581,16 @@ export function getImportedFonts() {
     name: entry.name,
     restricted: Boolean(entry.restricted),
     variants: Object.keys(entry.variants),
+    variantDetails: Object.entries(entry.variants).map(([style, v]) => ({
+      style,
+      styleLabel: formatStyleLabel(style),
+      fileName: v.fileName,
+      size: v.size || v.bytes?.length || 0,
+      format: v.format,
+      restricted: Boolean(v.restricted),
+      fsType: v.fsType,
+      postScriptName: v.postScriptName || '',
+    })),
   }));
 }
 

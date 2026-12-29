@@ -146,14 +146,21 @@ export default function ConversionPreview({ originalFile, outputResult, duration
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <AlertTriangle size={15} />
             <strong>
-              Fonts: {fontReport.embeddedCount} embedded · {fontReport.exactMatches} exact · {fontReport.substitutedCount} substituted
+              {fontReport.totalFamiliesDetected || fontReport.fonts?.length || 1} famil{(fontReport.totalFamiliesDetected || 1) === 1 ? 'y' : 'ies'} · {fontReport.totalVariantsDetected || fontReport.records.length} variant{(fontReport.totalVariantsDetected || fontReport.records.length) === 1 ? '' : 's'} · {fontReport.embeddedCount} embedded · {fontReport.exactMatches} original · {fontReport.substitutedCount} substituted
               {fontReport.engineVersion ? ` (${fontReport.engineVersion})` : ''}
             </strong>
           </div>
           {fontReport.records.map((r, i) => (
-            <small key={i} style={{ opacity: 0.9 }}>
-              {r.requestedFamily} {r.requestedStyle !== 'Regular' ? r.requestedStyle : ''} → <strong>{r.resolvedFamily}</strong>
-              {r.embeddedBytes > 0 ? ` · ${Math.round(r.embeddedBytes / 1024)} KB embedded` : ' · 0 bytes'}
+            <small key={i} style={{ opacity: 0.9, display: 'block', lineHeight: 1.45 }}>
+              <strong>{r.requestedFamily} {r.requestedStyle !== 'Regular' ? r.requestedStyle : ''}</strong>
+              {' → '}
+              <strong>{r.resolvedFamily}</strong>
+              {r.embeddedBytes > 0
+                ? ` · Embedded subset: ${r.embeddedBytes.toLocaleString()} B`
+                : ' · Embedded: 0 B'}
+              {r.compressedStreamBytes > 0 ? ` (compressed stream: ${r.compressedStreamBytes.toLocaleString()} B)` : ''}
+              {r.originalFileBytes > 0 ? ` · Original TTF: ${r.originalFileBytes.toLocaleString()} B` : ''}
+              {r.subsetted ? ' · subsetted' : ''}
               {r.pages?.length ? ` · p. ${r.pages.join(', ')}` : ''}
               {r.restricted ? ' · embedding restricted' : ''}
             </small>

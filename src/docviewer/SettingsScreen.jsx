@@ -50,7 +50,7 @@ import {
   setAppLock,
   verifyAppLock,
 } from './prefs';
-import { BUNDLED_FONT_CATALOG, getImportedFonts, importLocalFont } from './fontEngine';
+import { BUNDLED_FONT_CATALOG, getImportedFonts, importLocalFont, removeImportedFont } from './fontEngine';
 import appPackage from '../../package.json';
 
 const APP_VERSION = appPackage.version;
@@ -126,6 +126,7 @@ export default function SettingsScreen({
   const [bioBusy, setBioBusy] = useState(false);
   const [bioError, setBioError] = useState('');
   const [clearing, setClearing] = useState(false);
+  const [importedFontsVersion, setImportedFontsVersion] = useState(0);
 
   const refreshBiometricStatus = async () => {
     const status = await getBiometricStatus();
@@ -652,10 +653,10 @@ export default function SettingsScreen({
             </label>
           </div>
           <label className="dv-secondary" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, marginTop: 8, cursor: 'pointer' }}>
-            <Type size={16} /> Import Local Font (.ttf / .otf / .woff2)
+            <Type size={16} /> Import Local Font (.ttf / .otf / .woff2 / .ttc)
             <input
               type="file"
-              accept=".ttf,.otf,.woff,.woff2"
+              accept=".ttf,.otf,.woff2,.ttc"
               hidden
               onChange={async (e) => {
                 const file = e.target.files?.[0];
@@ -663,13 +664,51 @@ export default function SettingsScreen({
                 if (!file) return;
                 try {
                   const imported = await importLocalFont(file);
-                  notify?.(imported.restricted ? `Warning: ${imported.family} forbids embedding (fsType=${imported.fsType}).` : `Imported font: ${imported.family} (${imported.style})`);
+                  setImportedFontsVersion((v) => v + 1);
+                  const dupNote = imported.duplicate ? ' (replaced existing variant)' : '';
+                  notify?.(imported.restricted ? `Warning: ${imported.family} forbids embedding (fsType=${imported.fsType}).` : `Imported font: ${imported.family} (${imported.style})${dupNote}`);
                 } catch (err) {
                   notify?.(err?.message || 'Could not import font.');
                 }
               }}
             />
           </label>
+          {(() => {
+            const list = getImportedFonts(importedFontsVersion);
+            if (!list.length) return null;
+            return (
+              <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <strong style={{ fontSize: 13 }}>Imported Fonts (Saved Locally on Device)</strong>
+                {list.map((fam) => (
+                  <div key={fam.name} style={{ border: '1px solid var(--dv-border, #2B2D34)', borderRadius: 10, padding: '8px 10px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <strong style={{ fontSize: 13 }}>{fam.name}</strong>
+                      <button
+                        type="button"
+                        className="dv-secondary"
+                        style={{ padding: '4px 8px', fontSize: 11 }}
+                        onClick={async () => {
+                          await removeImportedFont(fam.name);
+                          setImportedFontsVersion((v) => v + 1);
+                          notify?.(`Removed ${fam.name}`);
+                        }}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                    <div style={{ fontFamily: `"${fam.name}", sans-serif`, fontSize: 14, opacity: 0.9, margin: '4px 0' }}>
+                      Aa Bb Cc 123 · ₹1,250.50
+                    </div>
+                    {(fam.variantDetails || []).map((v) => (
+                      <small key={v.style} style={{ display: 'block', opacity: 0.75, fontSize: 11 }}>
+                        {v.styleLabel} · {v.format?.toUpperCase()} · {v.size.toLocaleString()} B · {v.restricted ? `Restricted (fsType=${v.fsType})` : 'Embedding permitted'}
+                      </small>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            );
+          })()}
           <p className="dv-fineprint">Proprietary Microsoft fonts (Times New Roman, Calibri, Cambria, Aptos, Arial, Courier New) cannot be redistributed without a license. DOCVIEWER embeds legally bundled metric-compatible alternatives (Liberation Serif, Carlito, Caladea, Liberation Sans, Liberation Mono, Noto Sans, Noto Sans Tamil, Noto Serif Tamil) and discloses every substitution.</p>
         </Sheet>
       )}

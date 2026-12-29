@@ -11,7 +11,7 @@
 // - Maximum Layout Fidelity Mode with exact coordinate preservation
 // - Mixed Tamil / English / Currency (₹ € £ ° ± × ÷ %) vector script runs
 
-import { PDFDocument, PDFName, PDFDict } from 'pdf-lib';
+import { PDFDocument, PDFName, PDFDict, PDFArray, decodePDFRawStream } from 'pdf-lib';
 import {
   CONVERSION_ENGINE_VERSION,
   formatStyleLabel,
@@ -21,10 +21,12 @@ import {
 
 /**
  * Strip unused unembedded standard Type1 fonts (F1..F14) that jsPDF pre-registers
- * in /Resources/Font even when zero glyphs are drawn with them, so every PDF font
- * dictionary entry reported by PyMuPDF/pdffonts is genuinely used & embedded (> 0 bytes).
+ * in /Resources/Font even when zero glyphs are drawn with them, AND measure the
+ * EXACT embedded /FontFile2 program sizes (both decompressed subset bytes matching
+ * PyMuPDF's extract_font()[3] AND compressed PDF stream bytes) directly from the
+ * final generated PDF.
  */
-async function stripUnusedStandardFonts(pdfBytes) {
+async function finalizePdfAndMeasureFonts(pdfBytes) {
   const doc = await PDFDocument.load(pdfBytes);
   const context = doc.context;
   const pages = doc.getPages();
@@ -41,8 +43,6 @@ async function stripUnusedStandardFonts(pdfBytes) {
       if (!stream || typeof stream.getContents !== 'function') continue;
       let rawBytes;
       try {
-        // Attempt decoding FlateDecode if compressed via pdf-lib helper
-        const { decodePDFRawStream } = await import('pdf-lib');
         rawBytes = decodePDFRawStream(stream).decode();
       } catch {
         rawBytes = stream.getContents();
@@ -53,27 +53,81 @@ async function stripUnusedStandardFonts(pdfBytes) {
     }
   }
 
-  // Delete unused /Font dict entries on every page's /Resources (handling shared Resources dicts).
-  if (usedNames.size > 0) {
-    const visitedDicts = new Set();
-    for (const page of pages) {
-      const res = page.node.Resources();
-      if (!res) continue;
-      const fontObj = res.lookup(PDFName.of('Font'));
-      if (!(fontObj instanceof PDFDict)) continue;
-      if (visitedDicts.has(fontObj)) continue;
-      visitedDicts.add(fontObj);
-      const keys = [...fontObj.keys()];
-      for (const key of keys) {
-        const keyName = key.decodeText ? key.decodeText() : String(key).replace(/^\//, '');
-        if (!usedNames.has(keyName)) {
-          fontObj.delete(key);
+  // Delete unused /Font dict entries and measure every remaining embedded font stream.
+  const measuredFonts = {};
+  const visitedDicts = new Set();
+  for (const page of pages) {
+    const res = page.node.Resources();
+    if (!res) continue;
+    const fontObj = res.lookup(PDFName.of('Font'));
+    if (!(fontObj instanceof PDFDict)) continue;
+    if (visitedDicts.has(fontObj)) continue;
+    visitedDicts.add(fontObj);
+    const keys = [...fontObj.keys()];
+    for (const key of keys) {
+      const keyName = key.decodeText ? key.decodeText() : String(key).replace(/^\//, '');
+      if (usedNames.size > 0 && !usedNames.has(keyName)) {
+        fontObj.delete(key);
+        continue;
+      }
+      try {
+        const fontDict = context.lookup(fontObj.get(key));
+        if (!(fontDict instanceof PDFDict)) continue;
+        const baseFontObj = fontDict.lookup(PDFName.of('BaseFont'));
+        const baseFont = baseFontObj
+          ? String(baseFontObj.decodeText ? baseFontObj.decodeText() : baseFontObj).replace(/^\//, '').replace(/^[A-Z]{6}\+/, '')
+          : '';
+        const subtypeObj = fontDict.lookup(PDFName.of('Subtype'));
+        const subtype = subtypeObj
+          ? String(subtypeObj.decodeText ? subtypeObj.decodeText() : subtypeObj).replace(/^\//, '')
+          : '';
+
+        let descriptor = fontDict.lookup(PDFName.of('FontDescriptor'));
+        if (!descriptor) {
+          const descendants = fontDict.lookup(PDFName.of('DescendantFonts'));
+          if (descendants instanceof PDFArray && descendants.size() > 0) {
+            const firstDesc = context.lookup(descendants.get(0));
+            if (firstDesc instanceof PDFDict) {
+              descriptor = firstDesc.lookup(PDFName.of('FontDescriptor'));
+            }
+          }
         }
+        let embeddedProgramBytes = 0;
+        let compressedStreamBytes = 0;
+        if (descriptor instanceof PDFDict) {
+          const fontFileRef = descriptor.get(PDFName.of('FontFile2'))
+            || descriptor.get(PDFName.of('FontFile3'))
+            || descriptor.get(PDFName.of('FontFile'));
+          if (fontFileRef) {
+            const stream = context.lookup(fontFileRef);
+            if (stream && typeof stream.getContents === 'function') {
+              const compressed = stream.getContents();
+              compressedStreamBytes = compressed ? compressed.length : 0;
+              try {
+                const decoded = decodePDFRawStream(stream).decode();
+                embeddedProgramBytes = decoded ? decoded.length : compressedStreamBytes;
+              } catch {
+                embeddedProgramBytes = compressedStreamBytes;
+              }
+            }
+          }
+        }
+        if (baseFont) {
+          measuredFonts[baseFont] = {
+            baseFont,
+            subtype,
+            embeddedProgramBytes,
+            compressedStreamBytes,
+          };
+        }
+      } catch {
+        /* Skip malformed descriptor defensively. */
       }
     }
   }
 
-  return doc.save({ useObjectStreams: false });
+  const savedBytes = await doc.save({ useObjectStreams: false });
+  return { finalBytes: new Uint8Array(savedBytes), measuredFonts };
 }
 
 const TAMIL_RUN_RE = /([\u0B80-\u0BFF]+(?:\s+[\u0B80-\u0BFF]+)*)/g;
@@ -187,7 +241,7 @@ export async function createEmbeddedPdfDoc(options = {}) {
   const registeredVfs = new Set(); // `${pdfName}:${styleKey}`
   const ledger = new Map(); // `${requestedFamily}|${styleKey}` -> tracking record
 
-  const trackResolution = (spec, embeddedBytes, pageNum) => {
+  const trackResolution = (spec, originalFileBytes, pageNum) => {
     const key = `${spec.requestedFamily}|${spec.styleKey}|${spec.resolvedFamily}`;
     let entry = ledger.get(key);
     if (!entry) {
@@ -202,8 +256,11 @@ export async function createEmbeddedPdfDoc(options = {}) {
         exactMatch: spec.exactMatch,
         substituted: spec.substituted,
         restricted: spec.restricted,
-        embedded: embeddedBytes > 0,
-        embeddedBytes,
+        originalFileBytes,
+        embedded: originalFileBytes > 0,
+        embeddedBytes: 0, // Populated from actual final PDF /FontFile2 stream!
+        compressedStreamBytes: 0,
+        subsetted: false,
         pages: new Set(),
         reason: spec.reason,
         warning: spec.substituted || spec.restricted ? spec.reason : '',
@@ -373,11 +430,23 @@ export async function createEmbeddedPdfDoc(options = {}) {
     currentHeight = h;
   };
 
-  const buildReport = () => {
-    const records = [...ledger.values()].map((r) => ({
-      ...r,
-      pages: [...r.pages].sort((a, b) => a - b),
-    }));
+  const buildReport = (measuredFonts = {}) => {
+    const records = [...ledger.values()].map((r) => {
+      const m = measuredFonts[r.pdfName] || null;
+      const actualEmbedded = m ? m.embeddedProgramBytes : r.embeddedBytes;
+      const actualCompressed = m ? m.compressedStreamBytes : r.compressedStreamBytes;
+      const subsetted = Boolean(
+        actualEmbedded > 0 && r.originalFileBytes > 0 && actualEmbedded < r.originalFileBytes * 0.9,
+      );
+      return {
+        ...r,
+        embedded: actualEmbedded > 0,
+        embeddedBytes: actualEmbedded,
+        compressedStreamBytes: actualCompressed,
+        subsetted,
+        pages: [...r.pages].sort((a, b) => a - b),
+      };
+    });
     const uniqueOriginals = [...new Set(records.map((r) => r.requestedFamily))];
     const substituted = records.filter((r) => r.substituted);
     const restricted = records.filter((r) => r.restricted);
@@ -385,37 +454,48 @@ export async function createEmbeddedPdfDoc(options = {}) {
       engineVersion: CONVERSION_ENGINE_VERSION,
       fontMode,
       fonts: uniqueOriginals,
+      totalFamiliesDetected: uniqueOriginals.length,
+      totalVariantsDetected: records.length,
       totalFontsDetected: records.length,
       exactMatches: records.filter((r) => r.exactMatch).length,
       substitutedCount: substituted.length,
       restrictedCount: restricted.length,
       embeddedCount: records.filter((r) => r.embedded).length,
+      totalEmbeddedBytes: records.reduce((s, r) => s + (r.embeddedBytes || 0), 0),
+      totalOriginalFontBytes: records.reduce((s, r) => s + (r.originalFileBytes || 0), 0),
+      measuredFonts,
       records,
-      available: records.filter((r) => r.exactMatch).map((r) => r.requestedFamily),
+      available: [...new Set(records.filter((r) => r.exactMatch).map((r) => r.requestedFamily))],
       missing: [...new Set(substituted.map((r) => r.requestedFamily))],
       substitutions: substituted.map((r) => ({
         from: `${r.requestedFamily}${r.requestedStyle !== 'Regular' ? ` ${r.requestedStyle}` : ''}`,
         to: `${r.resolvedFamily}${r.requestedStyle !== 'Regular' ? ` ${r.requestedStyle}` : ''}`,
         pages: r.pages,
         reason: r.reason,
+        originalFileBytes: r.originalFileBytes,
         embeddedBytes: r.embeddedBytes,
+        compressedStreamBytes: r.compressedStreamBytes,
+        subsetted: r.subsetted,
         restricted: r.restricted,
       })),
       warning: substituted.length
-        ? `${substituted.length} font variant(s) substituted with embedded compatible TTF fonts.`
+        ? `${substituted.length} font variant(s) substituted with embedded compatible TTF subsets.`
         : '',
     };
   };
 
   const save = async () => {
-    const report = buildReport();
     const rawBuffer = doc.output('arraybuffer');
     let finalBytes = new Uint8Array(rawBuffer);
+    let measuredFonts = {};
     try {
-      finalBytes = new Uint8Array(await stripUnusedStandardFonts(finalBytes));
+      const finalized = await finalizePdfAndMeasureFonts(finalBytes);
+      finalBytes = finalized.finalBytes;
+      measuredFonts = finalized.measuredFonts;
     } catch {
       /* Preserve raw jsPDF output if font-dict pruning fails on an edge case. */
     }
+    const report = buildReport(measuredFonts);
     const blob = new Blob([finalBytes], { type: 'application/pdf' });
     return {
       blob,

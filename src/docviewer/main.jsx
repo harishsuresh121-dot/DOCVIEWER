@@ -4,6 +4,10 @@ import App from './App';
 import './design-system.css';
 import { I18nProvider } from './i18n';
 import { Capacitor } from '@capacitor/core';
+import { hydrateImportedFonts } from './fontEngine';
+
+// Restore user-imported licensed fonts from IndexedDB before/alongside startup.
+hydrateImportedFonts().catch(() => {});
 
 createRoot(document.getElementById('root')).render(
   <I18nProvider>
