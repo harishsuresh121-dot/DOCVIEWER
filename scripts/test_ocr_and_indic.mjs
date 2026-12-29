@@ -46,6 +46,13 @@ function levenshtein(a, b) {
   return dp[m][n];
 }
 
+function wordErrorRate(expected, actual) {
+  const a = expected.trim().split(/\s+/).filter(Boolean);
+  const b = actual.trim().split(/\s+/).filter(Boolean);
+  return levenshtein(a, b) / Math.max(1, a.length);
+}
+
+const results = [];
 for (const testCase of [
   { file: 'eng.png', lang: 'eng', expected: 'DOCVIEWER OCR TEST 2026' },
   { file: 'tam.png', lang: 'tam', expected: 'வணக்கம் உலகம்' },
@@ -62,5 +69,13 @@ for (const testCase of [
   const charDist = levenshtein(exp, got);
   const cer = ((charDist / Math.max(1, exp.length)) * 100).toFixed(2);
   const charAcc = Math.max(0, 100 - Number(cer)).toFixed(2);
-  console.log(`[OCR ${testCase.lang}] expected="${exp}" got="${got}" conf=${res.confidence}% charAccuracy=${charAcc}% CER=${cer}% time=${res.durationMs}ms`);
+  const wer = wordErrorRate(exp, got);
+  const wordAcc = Math.max(0, (1 - wer) * 100).toFixed(2);
+  const passed = Number(charAcc) >= 98 && Number(wordAcc) >= 98;
+  results.push({ lang: testCase.lang, passed, charAccuracy: Number(charAcc), wordAccuracy: Number(wordAcc), cer: Number(cer), wer: Number((wer * 100).toFixed(2)) });
+  console.log(`[${passed ? 'PASSED' : 'FAILED'} OCR ${testCase.lang}] expected="${exp}" got="${got}" conf=${res.confidence}% charAccuracy=${charAcc}% CER=${cer}% wordAccuracy=${wordAcc}% WER=${(wer * 100).toFixed(2)}% time=${res.durationMs}ms`);
+}
+
+if (results.some((result) => !result.passed)) {
+  process.exitCode = 1;
 }

@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useState } from 'react';
+﻿import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   X, Check, Trash2, RotateCcw, ShieldCheck, Sparkles, FolderOpen, Pencil, Share2,
   FolderInput, Copy, Star, Info, History, HardDrive, Calendar, Clock, Folder,
@@ -9,6 +9,7 @@ import AppLogo, { APP_LOGOS, DEFAULT_APP_LOGO } from './AppLogo';
 import { formatDate, formatSize, getScanCrop, setScanCrop, TYPE_LABEL } from './store';
 import { toolCtaKey } from './tools';
 import { LANGUAGES, useI18n } from './i18n';
+import { drafts, debounce } from './drafts';
 
 export function Sheet({ title, subtitle, onClose, children, footer, wide = false }) {
   const { t } = useI18n();
@@ -32,10 +33,58 @@ export function Sheet({ title, subtitle, onClose, children, footer, wide = false
   );
 }
 
-function CreateDocumentSheet({ title, subtitle, actionLabel, busyLabel, onClose, onCreate, busy }) {
+function CreateDocumentSheet({ title, subtitle, actionLabel, busyLabel, onClose, onCreate, busy, draftKey }) {
   const { t } = useI18n();
   const [name, setName] = useState('');
   const [body, setBody] = useState('');
+  const [pendingDraft, setPendingDraft] = useState(null);
+  const [savedHint, setSavedHint] = useState(false);
+  const creatingRef = useRef(false);
+  const dirtyRef = useRef(false);
+
+  const saveDraft = useMemo(
+    () => debounce((nextName, nextBody) => {
+      if (!draftKey) return;
+      if (!nextName.trim() && !nextBody.trim()) {
+        drafts.remove(draftKey);
+        return;
+      }
+      drafts.save(draftKey, { name: nextName, body: nextBody });
+      setSavedHint(true);
+    }, 350),
+    [draftKey],
+  );
+
+  useEffect(() => {
+    if (!draftKey) return undefined;
+    const saved = drafts.load(draftKey);
+    const data = saved?.data;
+    if (data && (String(data.name || '').trim() || String(data.body || '').trim())) {
+      setPendingDraft({ ...data, savedAt: saved.savedAt });
+    }
+    return () => saveDraft.cancel();
+  }, [draftKey, saveDraft]);
+
+  useEffect(() => {
+    if (!dirtyRef.current || pendingDraft) return;
+    saveDraft(name, body);
+  }, [name, body, pendingDraft, saveDraft]);
+
+  useEffect(() => {
+    if (!savedHint) return undefined;
+    const timer = setTimeout(() => setSavedHint(false), 1600);
+    return () => clearTimeout(timer);
+  }, [savedHint]);
+
+  const handleCreate = async () => {
+    creatingRef.current = true;
+    try {
+      await onCreate({ title: name.trim() || t('create.untitled'), body });
+    } finally {
+      creatingRef.current = false;
+    }
+  };
+
   return (
     <Sheet
       title={title}
@@ -45,32 +94,70 @@ function CreateDocumentSheet({ title, subtitle, actionLabel, busyLabel, onClose,
         <button
           className="dv-primary"
           disabled={busy || (!name.trim() && !body.trim())}
-          onClick={() => onCreate({ title: name.trim() || t('create.untitled'), body })}
+          onClick={handleCreate}
         >
           {busy ? busyLabel : actionLabel}
         </button>
       }
     >
+      {pendingDraft && (
+        <div className="dv-compare-warn" role="status" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 6 }}>
+          <strong>Unsaved draft found</strong>
+          <small>Saved {new Date(pendingDraft.savedAt || Date.now()).toLocaleString()}{pendingDraft.name ? ` — “${String(pendingDraft.name).slice(0, 60)}”` : ''}. Restore it or discard and start fresh.</small>
+          <div className="dv-work-row">
+            <button
+              type="button"
+              className="dv-primary"
+              onClick={() => {
+                setName(pendingDraft.name || '');
+                setBody(pendingDraft.body || '');
+                setPendingDraft(null);
+                dirtyRef.current = true;
+              }}
+            >Restore Draft</button>
+            <button
+              type="button"
+              className="dv-secondary"
+              onClick={() => {
+                drafts.remove(draftKey);
+                setPendingDraft(null);
+              }}
+            >Discard Draft</button>
+          </div>
+        </div>
+      )}
       <label className="dv-field">
         <span>{t('create.titleLabel')}</span>
-        <input value={name} onChange={(event) => setName(event.target.value)} placeholder={t('create.titlePlaceholder')} />
+        <input
+          value={name}
+          disabled={Boolean(pendingDraft)}
+          onChange={(event) => { dirtyRef.current = true; setPendingDraft(null); setName(event.target.value); }}
+          placeholder={t('create.titlePlaceholder')}
+        />
       </label>
       <label className="dv-field">
         <span>{t('create.contentLabel')}</span>
-        <textarea value={body} onChange={(event) => setBody(event.target.value)} rows={7} placeholder={t('create.contentPlaceholder')} />
+        <textarea
+          value={body}
+          disabled={Boolean(pendingDraft)}
+          onChange={(event) => { dirtyRef.current = true; setPendingDraft(null); setBody(event.target.value); }}
+          rows={7}
+          placeholder={t('create.contentPlaceholder')}
+        />
       </label>
+      {savedHint && <p className="dv-sheet-note" role="status">Draft autosaved on this device.</p>}
     </Sheet>
   );
 }
 
-export function CreatePdfSheet({ onClose, onCreate, busy }) {
+export function CreatePdfSheet({ onClose, onCreate, busy, draftKey = 'create-pdf' }) {
   const { t } = useI18n();
-  return <CreateDocumentSheet title={t('tool.create-pdf')} subtitle={t('create.subtitle')} actionLabel={t('tool.create-pdf')} busyLabel={t('create.creating')} onClose={onClose} onCreate={onCreate} busy={busy} />;
+  return <CreateDocumentSheet title={t('tool.create-pdf')} subtitle={t('create.subtitle')} actionLabel={t('tool.create-pdf')} busyLabel={t('create.creating')} onClose={onClose} onCreate={onCreate} busy={busy} draftKey={draftKey} />;
 }
 
-export function CreateTextSheet({ onClose, onCreate, busy }) {
+export function CreateTextSheet({ onClose, onCreate, busy, draftKey = 'create-txt' }) {
   const { t } = useI18n();
-  return <CreateDocumentSheet title={t('tool.create-txt')} subtitle={t('createTxt.subtitle')} actionLabel={t('tool.create-txt')} busyLabel={t('create.creating')} onClose={onClose} onCreate={onCreate} busy={busy} />;
+  return <CreateDocumentSheet title={t('tool.create-txt')} subtitle={t('createTxt.subtitle')} actionLabel={t('tool.create-txt')} busyLabel={t('create.creating')} onClose={onClose} onCreate={onCreate} busy={busy} draftKey={draftKey} />;
 }
 
 export function ToolSheet({ tool, onChoose, onClose }) {

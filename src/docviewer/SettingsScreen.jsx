@@ -81,16 +81,13 @@ export default function SettingsScreen({
   onOpenFiles,
   onManageFiles,
   onOpenRecycle,
-  onOpenStorage,
   onClearCache,
   onShare,
   onDialog,
   appLogo,
   prefs = getPrefs(),
   onPref,
-  storageBytes = 0,
   trash = [],
-  storageInfo = null,
   notify,
 }) {
   const { t, lang } = useI18n();
@@ -104,14 +101,6 @@ export default function SettingsScreen({
   const [sheet, setSheet] = useState(null);
   const [clearing, setClearing] = useState(false);
   const [importedFontsVersion, setImportedFontsVersion] = useState(0);
-
-  const progressBytes = storageBytes + trash.reduce((sum, item) => sum + (item.size || 0), 0);
-  const quota = storageInfo?.quota || 0;
-  const used = quota > 0 ? Math.max(storageInfo?.usage || 0, progressBytes) : progressBytes;
-  const storagePercent = quota > 0 ? Math.min(100, Math.max(1.5, (used / quota) * 100)) : 0;
-  const storageText = quota > 0
-    ? `${formatBytesShort(used)} of ${formatBytesShort(quota)} used`
-    : `${formatBytesShort(progressBytes)} stored on this device`;
 
   async function clearCacheNow() {
     if (clearing) return;
@@ -166,20 +155,7 @@ export default function SettingsScreen({
           <Row Icon={Globe} title={t('settings.language')} subtitle={language.native} onClick={() => onDialog('language')} chevron />
         </div>
 
-        <h2 className="dv-group-label">STORAGE</h2>
         <div className="dv-settings-group">
-          <button type="button" className="dv-storage-summary" onClick={onOpenStorage}>
-            <span className="dv-storage-summary-head">
-              <span>
-                <strong>Storage Usage</strong>
-                <small>{storageText}</small>
-              </span>
-              <ChevronRight size={18} className="dv-chevron" />
-            </span>
-            <span className="dv-progress-track">
-              <span style={{ width: `${quota > 0 ? storagePercent : Math.min(100, Math.max(4, progressBytes > 0 ? 12 : 3))}%` }} />
-            </span>
-          </button>
           <Row Icon={Files} title="Import Files" subtitle="Add documents from this device" onClick={onOpenFiles} chevron />
           <Row
             Icon={RefreshCw}
@@ -518,10 +494,3 @@ export default function SettingsScreen({
   );
 }
 
-function formatBytesShort(bytes = 0) {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}

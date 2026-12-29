@@ -20,6 +20,78 @@ export const SUPPORTED_OCR_LANGS = [
 
 let tessCorePromise = null;
 const loadedLangData = new Map();
+const mountedLangs = new Set();
+import { computeOcrResize, preprocessImageData, estimateSkewAngle } from './ocrPreprocess.js';
+export { computeOcrResize, preprocessImageData, estimateSkewAngle };
+
+/**
+ * Offline preprocessing pipeline for OCR:
+ * grayscale -> shadow/illumination normalization -> percentile contrast stretch
+ * (optional Sauvola adaptive threshold) -> small-angle deskew.
+ * Safe no-op if a 2D canvas context is unavailable. Telemetry is attached as
+ * canvas.__ocrPreprocess for diagnostics/tests.
+ */
+export function preprocessCanvasForOcr(canvas, options = {}) {
+  if (!canvas || typeof canvas.getContext !== 'function') return canvas;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx || !canvas.width || !canvas.height) return canvas;
+  const w = canvas.width;
+  const h = canvas.height;
+  const img = ctx.getImageData(0, 0, w, h);
+  const gray = new Uint8ClampedArray(w * h);
+  for (let i = 0, p = 0; i < gray.length; i += 1, p += 4) {
+    gray[i] = (img.data[p] * 77 + img.data[p + 1] * 150 + img.data[p + 2] * 29) >> 8;
+  }
+  const skewInfo = options.deskew === false ? { angle: 0, confidence: 0 } : estimateSkewAngle(gray, w, h);
+  const processed = preprocessImageData(img.data, w, h, {
+    shadowRemoval: options.shadowRemoval !== false,
+    contrast: options.contrast !== false,
+    adaptive: Boolean(options.adaptive),
+    despeckle: Boolean(options.despeckle),
+  });
+  ctx.putImageData(new ImageData(new Uint8ClampedArray(processed.data), w, h), 0, 0);
+
+  // Deskew only when the projection has a strong, unambiguous signal; a false
+  // rotation hurts clean scans more than a small residual skew.
+  const skewAngle = Math.abs(skewInfo.angle) >= 1 && skewInfo.confidence >= 0.15 ? skewInfo.angle : 0;
+  let rotationMs = 0;
+  if (skewAngle && typeof document !== 'undefined') {
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const rad = (skewAngle * Math.PI) / 180;
+    const cos = Math.abs(Math.cos(rad));
+    const sin = Math.abs(Math.sin(rad));
+    const nw = Math.ceil(w * cos + h * sin);
+    const nh = Math.ceil(w * sin + h * cos);
+    const tmp = document.createElement('canvas');
+    tmp.width = nw;
+    tmp.height = nh;
+    const tctx = tmp.getContext('2d');
+    if (tctx) {
+      tctx.fillStyle = '#ffffff';
+      tctx.fillRect(0, 0, nw, nh);
+      tctx.translate(nw / 2, nh / 2);
+      tctx.rotate(rad);
+      tctx.drawImage(canvas, -w / 2, -h / 2);
+      canvas.width = nw;
+      canvas.height = nh;
+      const out = canvas.getContext('2d', { willReadFrequently: true });
+      out.fillStyle = '#ffffff';
+      out.fillRect(0, 0, nw, nh);
+      out.drawImage(tmp, 0, 0);
+      tmp.width = tmp.height = 0;
+    }
+    rotationMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+  }
+  canvas.__ocrPreprocess = {
+    skewAngle,
+    skewConfidence: Number(skewInfo.confidence.toFixed(3)),
+    rotationMs,
+    shadowRemoved: options.shadowRemoval !== false,
+    adaptiveThreshold: Boolean(options.adaptive),
+    contrastStretched: options.contrast !== false,
+  };
+  return canvas;
+}
 
 function loadScriptTag(url) {
   return new Promise((resolve, reject) => {
@@ -122,12 +194,18 @@ export async function recognizeImageOffline(input, options = {}) {
   const tessDir = '/tessdata';
   try { tess.FS.mkdir(tessDir); } catch { /* already exists */ }
   for (const code of langCodes) {
+    const targetPath = `${tessDir}/${code}.traineddata`;
+    if (mountedLangs.has(code) && !modelLoader) {
+      continue;
+    }
     const modelBytes = await fetchModelBytes(code, modelLoader);
-    tess.FS.writeFile(`${tessDir}/${code}.traineddata`, modelBytes);
+    tess.FS.writeFile(targetPath, modelBytes);
+    if (!modelLoader) mountedLangs.add(code);
   }
 
   let imageBytes;
   if (typeof HTMLCanvasElement !== 'undefined' && input instanceof HTMLCanvasElement) {
+    if (options.preprocess !== false) preprocessCanvasForOcr(input, options.preprocessOptions || {});
     const blob = await new Promise((resolve, reject) => {
       input.toBlob((b) => (b ? resolve(b) : reject(new Error('Could not encode canvas for OCR.'))), 'image/png');
     });
@@ -165,6 +243,7 @@ export async function recognizeImageOffline(input, options = {}) {
       language: langCodes.join('+'),
       durationMs,
       offline: true,
+      preprocess: input?.__ocrPreprocess || null,
     };
   } finally {
     try { api.End(); } catch { /* noop */ }
@@ -175,4 +254,19 @@ export async function recognizeImageOffline(input, options = {}) {
 
 export function clearOcrModelCache() {
   loadedLangData.clear();
+  mountedLangs.clear();
+}
+
+export async function releaseOcrEngine() {
+  const prev = tessCorePromise;
+  clearOcrModelCache();
+  tessCorePromise = null;
+  if (prev) {
+    try {
+      const tess = await prev;
+      for (const code of ['eng', 'tam']) {
+        try { tess.FS.unlink(`/tessdata/${code}.traineddata`); } catch { /* noop */ }
+      }
+    } catch { /* noop */ }
+  }
 }

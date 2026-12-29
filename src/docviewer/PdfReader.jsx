@@ -17,10 +17,15 @@ function PdfPage({ doc, number, width }) {
   useEffect(() => {
     let cancelled = false;
     let task;
+    let pageRef = null;
     (async () => {
       try {
         const page = await doc.getPage(number);
-        if (cancelled) return;
+        pageRef = page;
+        if (cancelled) {
+          try { page.cleanup(); } catch { /* noop */ }
+          return;
+        }
         const base = page.getViewport({ scale: 1 });
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
         const wanted = (width / base.width) * dpr;
@@ -40,6 +45,8 @@ function PdfPage({ doc, number, width }) {
         // Closing or changing zoom/page cancels in-flight renders; pdf.js may reject
         // these with "Rendering cancelled" or "Transport destroyed" after cleanup.
         if (!cancelled && renderError?.name !== 'RenderingCancelledException') console.error(renderError);
+      } finally {
+        try { pageRef?.cleanup(); } catch { /* noop */ }
       }
     })();
     return () => {
@@ -48,6 +55,10 @@ function PdfPage({ doc, number, width }) {
         task?.cancel();
       } catch {
         /* already finished */
+      }
+      if (canvasRef.current) {
+        canvasRef.current.width = 0;
+        canvasRef.current.height = 0;
       }
     };
   }, [doc, number, width]);

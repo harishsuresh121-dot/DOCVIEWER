@@ -17,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import CameraScanner from './CameraScanner';
-import { recognizeImageOffline, SUPPORTED_OCR_LANGS } from './offlineOcr';
+import { recognizeImageOffline, SUPPORTED_OCR_LANGS, computeOcrResize } from './offlineOcr';
 import { textToPdf } from './pdfTools';
 import { formatSize, saveBlob } from './store';
 import { baseName } from './pdfOperations';
@@ -31,28 +31,28 @@ function isImageFile(file) {
   return /\.(png|jpe?g|webp|bmp)$/i.test(file.name || '');
 }
 
-async function normalizeImageForOcr(file) {
+async function prepareImageForOcr(file) {
   const name = file?.name || '';
   const isNativeFormat = /\.(png|jpe?g)$/i.test(name) || /^image\/(png|jpeg)$/i.test(file?.type || '');
   try {
-    if (typeof createImageBitmap === 'function') {
+    if (typeof createImageBitmap === 'function' && typeof document !== 'undefined') {
       const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' }).catch(() => createImageBitmap(file));
       const bw = bitmap.width || 1;
       const bh = bitmap.height || 1;
-      const ratio = Math.min(1, MAX_OCR_DIMENSION / Math.max(bw, bh));
+      // Downscale oversized photos to 3200px; upscale small/low-res text images up to 2x
+      // so Tesseract receives enough x-height for accurate recognition.
+      const target = computeOcrResize(bw, bh, { maxDimension: MAX_OCR_DIMENSION });
       const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(bw * ratio));
-      canvas.height = Math.max(1, Math.round(bh * ratio));
+      canvas.width = target.width;
+      canvas.height = target.height;
       const ctx = canvas.getContext('2d');
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
       bitmap.close?.();
-      const pngBlob = await new Promise((resolve, reject) => {
-        canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('Could not encode image.'))), 'image/png');
-      });
-      canvas.width = canvas.height = 0;
-      return new Uint8Array(await pngBlob.arrayBuffer());
+      return canvas;
     }
   } catch {
     if (!isNativeFormat) {
@@ -107,18 +107,27 @@ export default function OcrTool({ library = [], onSave, onClose }) {
     setResult(null);
     setProgress({ step: 1, total: 4, label: 'Preparing image locally...' });
 
+    let prepared = null;
     try {
-      const imageBytes = await normalizeImageForOcr(file);
+      prepared = await prepareImageForOcr(file);
       if (token !== runTokenRef.current) return;
 
-      const ocrResult = await recognizeImageOffline(imageBytes, {
+      const ocrResult = await recognizeImageOffline(prepared, {
         lang: selectedLang,
+        // Preserve the proven clean-scan path by default; shadow removal and
+        // high-confidence deskew are available in the pipeline for difficult
+        // camera captures without applying an aggressive threshold to all OCR.
+        preprocessOptions: { shadowRemoval: false, contrast: true, deskew: true },
         onProgress: (step, total, label) => {
           if (token === runTokenRef.current) {
             setProgress({ step, total, label });
           }
         },
       });
+      if (prepared && typeof HTMLCanvasElement !== 'undefined' && prepared instanceof HTMLCanvasElement) {
+        prepared.width = prepared.height = 0;
+        prepared = null;
+      }
       if (token !== runTokenRef.current) return;
 
       setResult(ocrResult);

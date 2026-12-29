@@ -6,7 +6,7 @@ import { useI18n } from './i18n';
 import { formatSize, saveBlob } from './store';
 import { imagesToPdf, mergePdfs } from './pdfTools';
 import { splitPdf, managePdf, baseName } from './pdfOperations';
-import { openPdf, pdfImages, pdfToWord, compressPdf, editPdf, renderPage, extractAllPdfImages, extractPageImages, extractPageTextColors, removeBlankPdfPages } from './pdfRender';
+import { openPdf, pdfImages, pdfToWord, compressPdfWithReport, editPdf, renderPage, extractAllPdfImages, extractPageImages, extractPageTextColors, removeBlankPdfPages } from './pdfRender';
 import { addWatermarkToPdf, addPageNumbersToPdf, cropPdf } from './pdfEnhancements';
 import { pdfItemsToText, buildXlsxFromPdfPages } from './pdfToExcel';
 import { buildPptxFromPdfPages } from './pdfToPptx';
@@ -17,7 +17,10 @@ import PdfEditor from './PdfEditor';
 import CameraScanner from './CameraScanner';
 import ConversionPreview from './ConversionPreview';
 import { getPref, getPrefs, savePrefs } from './prefs';
+import { buildValidationReport, validateOutputSignature } from './conversionValidator';
 import { analyzeOfficeFonts, analyzePdfFonts, importLocalFont } from './fontEngine';
+import { inspectPdfBlob, extractTextFromOutput } from './outputInspector';
+import { drafts, DRAFT_KEYS } from './drafts';
 
 function Thumbnail({ file, rotation=0 }) {
   const [url,setUrl]=useState('');
@@ -48,7 +51,7 @@ export default function ToolWorkbench({ tool, library, onSave, onClose, initial=
   const [cameraOpen,setCameraOpen]=useState(false);
   const [ranges,setRanges]=useState(''), [splitMode,setSplitMode]=useState('ranges'), [every,setEvery]=useState(1), [combine,setCombine]=useState(false);
   const [pages,setPages]=useState([]), [pageCount,setPageCount]=useState(0), [loadingPages,setLoadingPages]=useState(false);
-  const [compression,setCompression]=useState('recommended'), [password,setPassword]=useState(''), [repeat,setRepeat]=useState(''), [showPassword,setShowPassword]=useState(false);
+  const [compression,setCompression]=useState('recommended'), [targetKb,setTargetKb]=useState(500), [password,setPassword]=useState(''), [repeat,setRepeat]=useState(''), [showPassword,setShowPassword]=useState(false);
   const [pageSize,setPageSize]=useState('original'), [margin,setMargin]=useState('none'), [wordMode,setWordMode]=useState('editable'), [edits,setEdits]=useState({});
   const [imageLayout,setImageLayout]=useState('fit'), [imageOrientation,setImageOrientation]=useState('auto'), [imageQuality,setImageQuality]=useState('original');
   const [savings,setSavings]=useState(null), [downloadBusy,setDownloadBusy]=useState(false);
@@ -56,6 +59,7 @@ export default function ToolWorkbench({ tool, library, onSave, onClose, initial=
   const [fontReport,setFontReport]=useState(null), [durationMs,setDurationMs]=useState(0);
   const [missingFontDialog,setMissingFontDialog]=useState(null);
   const [outputFontReport,setOutputFontReport]=useState(null);
+  const [validation,setValidation]=useState(null);
   const [wmText,setWmText]=useState('CONFIDENTIAL'), [wmOpacity,setWmOpacity]=useState(0.22), [wmAngle,setWmAngle]=useState(45);
   const [pnPos,setPnPos]=useState('bottom-center'), [pnFmt,setPnFmt]=useState('n-of-total');
   const [cropMargin,setCropMargin]=useState(24);
@@ -103,7 +107,7 @@ export default function ToolWorkbench({ tool, library, onSave, onClose, initial=
   }
   async function run(overrideFontMode = null) {
     if(!items.length||busy)return;
-    setError('');setBusy(true);setProgress('');setSavings(null);setMissingFontDialog(null);setOutputFontReport(null);
+    setError('');setBusy(true);setProgress('');setSavings(null);setMissingFontDialog(null);setOutputFontReport(null);setValidation(null);
     const startedAt = performance.now();
     const activeFontMode = overrideFontMode || getPref('fontMode') || 'compatible';
     try {
@@ -177,17 +181,81 @@ export default function ToolWorkbench({ tool, library, onSave, onClose, initial=
         outputs=[{name:outputName+'-edited.pdf',blob:await editPdf(first,edits,updateProgress)}];
       } else if(['protect','unlock','compress'].includes(tool)) {
         if(tool==='protect'&&(!password||password!==repeat))throw Error(t('work.passwordMismatch'));
-        outputs=[];let before=0,after=0;
+        outputs=[];let before=0,after=0,compNote='';
         for(let i=0;i<items.length;i++) { const file=items[i].file;updateProgress(i+1,items.length);
-          const blob=tool==='compress'?await compressPdf(file,compression,updateProgress):await processQpdf(file,tool,password);
-          outputs.push({name:`${items.length===1?outputName:baseName(file.name)}-${tool}.pdf`,blob});before+=file.size;after+=blob.size;
+          if(tool==='compress'){
+            const rep=await compressPdfWithReport(file,compression,updateProgress,{targetBytes:Number(targetKb)*1024});
+            if(rep.note)compNote=rep.note;
+            outputs.push({name:`${items.length===1?outputName:baseName(file.name)}-${tool}.pdf`,blob:rep.blob});before+=file.size;after+=rep.blob.size;
+          } else {
+            const blob=await processQpdf(file,tool,password);
+            outputs.push({name:`${items.length===1?outputName:baseName(file.name)}-${tool}.pdf`,blob});before+=file.size;after+=blob.size;
+          }
         }
-        if(tool==='compress')setSavings({before,after});
+        if(tool==='compress')setSavings({before,after,note:compNote});
       } else throw Error(t('work.unavailable'));
       const saved=[];
-      for(const output of outputs) {try{await onSave(output);saved.push(output);}catch(e){setResults(saved);throw Error(t('work.saveFailed')+' '+e.message);}}
+      const rank={'Conversion Successful':0,'Completed with Warnings':1,'Manual Review Recommended':2,'Conversion Failed':3};
+      let combinedValidation=null;
+      // Gather independent, measured validation facts from the real source and output files.
+      let sourceFactsPromise=null;
+      const getSourceFacts=()=>{
+        if(sourceFactsPromise) return sourceFactsPromise;
+        if(first&&/\.pdf$/i.test(first.name)) sourceFactsPromise=inspectPdfBlob(first,openPdf,{maxPages:40}).catch(()=>null);
+        else sourceFactsPromise=Promise.resolve(null);
+        return sourceFactsPromise;
+      };
+      const isPdfOut=ext=>ext==='pdf';
+      for(const output of outputs) {
+        const ext=output.name.split('.').pop().toLowerCase();
+        const signature=await validateOutputSignature(output.blob,ext);
+        if(!signature.valid) throw Error(`Conversion Failed: ${signature.reason}`);
+        const fr=output.blob?.__fontReport||(outputs.length===1?(outputFontReport||fontReport):null);
+        let facts={expectedPages:null,actualPages:null,sourceText:'',outputText:'',imageCount:null,expectedImages:null,blankPages:null,clippedItems:null,inspectedPages:null,truncated:false};
+        try{
+          if(isPdfOut(ext)){
+            const outPdf=await inspectPdfBlob(output.blob,openPdf,{maxPages:40});
+            facts.actualPages=outPdf.totalPages; facts.outputText=outPdf.text; facts.imageCount=outPdf.imageCount;
+            facts.blankPages=outPdf.blankPages; facts.clippedItems=outPdf.clippedItems; facts.inspectedPages=outPdf.inspectedPages; facts.truncated=outPdf.truncated;
+          } else {
+            const outText=await extractTextFromOutput(output.blob,ext);
+            facts.outputText=outText.text;
+          }
+        }catch{ /* output inspection is best-effort; signature check still governs */ }
+        if(tool==='merge'){
+          try{
+            let pages=0,texts=[],imgs=0,allSampled=true;
+            for(const item of items.slice(0,20)){
+              if(!/\.pdf$/i.test(item.file.name)) continue;
+              const f=await inspectPdfBlob(item.file,openPdf,{maxPages:40}).catch(()=>null);
+              if(!f){allSampled=false;continue;}
+              pages+=f.totalPages; texts.push(f.text); imgs+=f.imageCount; if(f.truncated) allSampled=false;
+            }
+            if(allSampled){facts.expectedPages=pages; facts.expectedImages=imgs;}
+            facts.sourceText=texts.join('\n');
+          }catch{ /* leave source text unverified */ }
+        } else if(first&&/\.pdf$/i.test(first.name)&&['compress','add-watermark','add-page-numbers','crop-pdf','protect','unlock','remove-blank-pages','edit-text','annotate','fill-sign','pdf-word','pdf-excel','pdf-ppt','pdf-txt','manage-pages'].includes(tool)){
+          const src=await getSourceFacts();
+          if(src){
+            if(tool==='remove-blank-pages'){ if(!src.truncated) facts.expectedPages=Math.max(0,src.totalPages-src.blankPages); }
+            else if(tool==='manage-pages'){ facts.expectedPages=pages.length; }
+            else if(isPdfOut(ext)||['pdf-word','pdf-excel','pdf-ppt','pdf-txt'].includes(tool)){ facts.expectedPages=src.totalPages; }
+            if(['compress','add-watermark','add-page-numbers','crop-pdf','protect','unlock','remove-blank-pages','edit-text','annotate','fill-sign','pdf-word','pdf-excel','pdf-ppt','pdf-txt'].includes(tool)) facts.sourceText=src.text;
+            if((isPdfOut(ext)&&tool!=='compress')&&!src.truncated) facts.expectedImages=src.imageCount;
+          }
+        }
+        const report=buildValidationReport({signature,missingFonts:Array.isArray(fr?.missing)?fr.missing:[],...facts});
+        if(!combinedValidation||rank[report.status]>rank[combinedValidation.status]){
+          combinedValidation={...report,warnings:[...new Set([...(combinedValidation?.warnings||[]),...(report.warnings||[])])]};
+        } else {
+          combinedValidation.warnings=[...new Set([...combinedValidation.warnings,...report.warnings])];
+        }
+        try{await onSave(output);saved.push(output);}catch(e){setResults(saved);throw Error(t('work.saveFailed')+' '+e.message);}
+      }
+      if(editable.includes(tool)&&first) drafts.remove(DRAFT_KEYS.annotations(tool,first));
       setDurationMs(performance.now() - startedAt);
       if (saved[0]?.blob?.__fontReport) setOutputFontReport(saved[0].blob.__fontReport);
+      setValidation(combinedValidation);
       setResults(saved);setPassword('');setRepeat('');
     } catch(e) {
       if (e?.code === 'MISSING_FONTS' || e?.code === 'RESTRICTED_FONT') {
@@ -204,8 +272,9 @@ export default function ToolWorkbench({ tool, library, onSave, onClose, initial=
       {!!items.length && <p className="dv-work-local">{t('work.local')}</p>}
       {error&&<p className="dv-tool-error" role="alert">{error}</p>}
       {cameraOpen?<CameraScanner onCapture={addCameraCapture} onClose={()=>setCameraOpen(false)}/>:results.length>0?<section className="dv-work-results"><h2><Check/> {t('work.saved')}</h2>
-        {savings&&savings.after<savings.before&&<p>{formatSize(savings.before)} → {formatSize(savings.after)} · {Math.round((1-savings.after/savings.before)*100)}% {t('work.smaller')}</p>}
-        {savings&&savings.after>=savings.before&&<p>{formatSize(savings.before)} → {formatSize(savings.before)} · This file is already optimized and cannot be compressed further with this mode. Original file kept unchanged.</p>}
+        {validation&&<div className="dv-compare-warn" role="status" style={{flexDirection:'column',alignItems:'flex-start',gap:4}}><strong>{validation.status}</strong>{validation.warnings?.length>0&&<small style={{lineHeight:1.45}}>{validation.warnings.join(' ')}</small>}</div>}
+        {savings&&savings.after<savings.before&&<p>{formatSize(savings.before)} → {formatSize(savings.after)} · {Math.round((1-savings.after/savings.before)*100)}% {t('work.smaller')}{savings.note?` · ${savings.note}`:''}</p>}
+        {savings&&savings.after>=savings.before&&<p>{formatSize(savings.before)} → {formatSize(savings.before)} · {savings.note||'This file is already optimized and cannot be compressed further with this mode. Original file kept unchanged.'}</p>}
         {results.map((r,i)=><div key={i} className="dv-work-file"><div><strong>{r.name}</strong><small>{formatSize(r.blob.size)}</small></div><button disabled={downloadBusy} aria-label={`${t('viewer.download')} ${r.name}`} onClick={()=>download(r)}><Download/></button></div>)}
         {results.length===1&&first&&<ConversionPreview originalFile={first} outputResult={results[0]} durationMs={durationMs} fontReport={outputFontReport||fontReport}/>}
         {results.length>1&&<button className="dv-primary" disabled={downloadBusy} onClick={async()=>{setDownloadBusy(true);try{const zip=new JSZip();for(const r of results)zip.file(r.name,await r.blob.arrayBuffer());await saveBlob(await zip.generateAsync({type:'blob'}),'DOCVIEWER-results.zip');}catch(e){setError(e.message);}finally{setDownloadBusy(false);}}}>{t('work.downloadZip')}</button>}
@@ -254,7 +323,7 @@ export default function ToolWorkbench({ tool, library, onSave, onClose, initial=
               <button type="button" className="dv-secondary" disabled={busy} onClick={()=>pageImageInput.current?.click()}><ImageIcon size={17}/>{t('work.insertImage')}</button>
               <input ref={pageImageInput} className="dv-page-image-input" data-testid="manage-page-image" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/*" multiple hidden onChange={e=>{addInsertPages(e.target.files);e.target.value='';}} aria-label={t('work.insertImageAria')}/>
             </div></>}
-          {tool==='compress'&&<><label className="dv-field">{t('work.compression')}<select value={compression} onChange={e=>setCompression(e.target.value)}><option value="lossless">{t('work.lossless')}</option><option value="high">High Quality</option><option value="recommended">{t('work.balanced')}</option><option value="extreme">{t('work.extreme')}</option></select></label><p className="dv-sheet-note">{compression==='lossless'?'Lossless keeps all text searchable and selectable.':'Note: This mode re-encodes pages as compressed images to reduce size on scanned/image-heavy PDFs. Choose Lossless to preserve searchable text.'}</p></>}
+          {tool==='compress'&&<><label className="dv-field">{t('work.compression')}<select value={compression} onChange={e=>setCompression(e.target.value)}><option value="lossless">{t('work.lossless')}</option><option value="low">Low compression (Best quality)</option><option value="recommended">{t('work.balanced')}</option><option value="high">High compression</option><option value="extreme">{t('work.extreme')}</option><option value="target">Custom target size</option></select></label>{compression==='target'&&<div className="dv-work-options"><label className="dv-field">Target preset<select value={[100,200,500,1024,2048,5120].includes(Number(targetKb))?String(targetKb):'custom'} onChange={e=>{if(e.target.value!=='custom')setTargetKb(Number(e.target.value));}}><option value="100">100 KB</option><option value="200">200 KB</option><option value="500">500 KB</option><option value="1024">1 MB</option><option value="2048">2 MB</option><option value="5120">5 MB</option><option value="custom">Custom</option></select></label><label className="dv-field">Target size (KB)<input type="number" min="10" max="100000" value={targetKb} onChange={e=>setTargetKb(Math.max(10,Number(e.target.value)||100))}/></label></div>}<p className="dv-sheet-note">{compression==='lossless'?'Lossless keeps all text searchable and selectable.':compression==='target'?'Tries lossless first to preserve searchable text, then steps image quality adaptively to approach your target size.':'Note: This mode re-encodes pages as compressed images to reduce size on scanned/image-heavy PDFs. Choose Lossless to preserve searchable text.'}</p></>}
           {['protect','unlock'].includes(tool)&&<><label className="dv-field">{t(tool==='unlock'?'work.currentPassword':'work.password')}<input type={showPassword?'text':'password'} autoComplete="new-password" value={password} onChange={e=>setPassword(e.target.value)}/></label>{tool==='protect'&&<label className="dv-field">{t('work.repeatPassword')}<input type={showPassword?'text':'password'} autoComplete="new-password" value={repeat} onChange={e=>setRepeat(e.target.value)}/></label>}<label className="dv-work-check"><input type="checkbox" checked={showPassword} onChange={e=>setShowPassword(e.target.checked)}/>{t('work.showPassword')}</label><p className="dv-sheet-note">{t(tool==='protect'?'work.protectNote':'work.unlockNote')}</p></>}
           {editable.includes(tool)&&<PdfEditor file={first} mode={tool} edits={edits} onChange={setEdits}/>}
         </>}

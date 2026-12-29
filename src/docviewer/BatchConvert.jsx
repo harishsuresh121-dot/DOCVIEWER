@@ -1,10 +1,10 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
   X, Plus, Trash2, Play, Pause, RotateCcw, Download, FolderOpen,
   CheckCircle2, AlertCircle, Clock, Loader2, Ban, ArrowUp, ArrowDown,
 } from 'lucide-react';
-import { formatSize, saveBlob } from './store';
+import { formatSize, saveBlob, saveDraftRecord, loadDraftRecord, deleteDraftRecord } from './store';
 import { openPdf, pdfToWord, compressPdf, pdfImages, removeBlankPdfPages, extractPageImages, extractPageTextColors } from './pdfRender';
 import { pdfItemsToText, buildXlsxFromPdfPages } from './pdfToExcel';
 import { buildPptxFromPdfPages } from './pdfToPptx';
@@ -14,6 +14,7 @@ import { getPref } from './prefs';
 import { convertExcelToVectorPdf } from './excelToPdf';
 import { imagesToPdf } from './pdfTools';
 import { baseName } from './pdfOperations';
+import { runAdaptiveQueue, computeSummary, resolveConflictName } from './batchQueue';
 
 const OPERATIONS = [
   { id: 'pdf-word', label: 'PDF → Word (.docx)', accept: (n) => /\.pdf$/i.test(n) },
@@ -39,6 +40,8 @@ const STATUS_META = {
   cancelled: { label: 'Cancelled', Icon: Ban, color: '#F59E0B' },
   skipped: { label: 'Skipped', Icon: Ban, color: '#94A3B8' },
 };
+
+const SESSION_KEY = 'batch-session';
 
 async function runSingle(op, file, opts, outStem) {
   if (op === 'pdf-word') return [{ name: `${outStem}.docx`, blob: await pdfToWord(file, () => {}, 'editable') }];
@@ -103,9 +106,14 @@ async function runSingle(op, file, opts, outStem) {
   throw new Error('Unsupported batch operation.');
 }
 
+function opAccepts(opId, name) {
+  const def = OPERATIONS.find((o) => o.id === opId) || OPERATIONS[0];
+  return def.accept(name);
+}
+
 export default function BatchConvert({ library = [], onSave, onClose }) {
   const [op, setOp] = useState('pdf-word');
-  const [jobs, setJobs] = useState([]);
+  const [jobs, setJobsState] = useState([]);
   const [running, setRunning] = useState(false);
   const [paused, setPaused] = useState(false);
   const [showLib, setShowLib] = useState(false);
@@ -114,85 +122,201 @@ export default function BatchConvert({ library = [], onSave, onClose }) {
   const [compression, setCompression] = useState('recommended');
   const [watermarkText, setWatermarkText] = useState('CONFIDENTIAL');
   const [durationMs, setDurationMs] = useState(0);
-  const cancelRef = useRef(false);
-  const pausedRef = useRef(false);
+  const [summary, setSummary] = useState(null);
+  const [notice, setNotice] = useState('');
+  const [concurrency, setConcurrency] = useState(0);
+  const [recoveredCount, setRecoveredCount] = useState(0);
+  const jobsRef = useRef([]);
+  const queueRef = useRef(null);
   const fileInputRef = useRef(null);
+  const usedNamesRef = useRef(new Set());
+  const libraryRef = useRef(library);
+  libraryRef.current = library;
+  const busyRef = useRef(false);
+  busyRef.current = running;
 
-  const currentOp = OPERATIONS.find((o) => o.id === op) || OPERATIONS[0];
+  const currentOp = useMemo(() => OPERATIONS.find((o) => o.id === op) || OPERATIONS[0], [op]);
+
+  const setJobs = (updater) => {
+    setJobsState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      jobsRef.current = next;
+      return next;
+    });
+  };
+
+  // Restore interrupted/queued batch session on mount.
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const record = await loadDraftRecord(SESSION_KEY);
+        const data = record?.data;
+        if (!alive || !data || !Array.isArray(data.jobs) || !data.jobs.length) return;
+        let interrupted = 0;
+        const restored = data.jobs.map((job) => {
+          if (job.status === 'processing') {
+            interrupted += 1;
+            return { ...job, status: 'waiting', error: '' };
+          }
+          return job;
+        });
+        const restoredOp = OPERATIONS.some((o) => o.id === data.op) ? data.op : 'pdf-word';
+        setOp(restoredOp);
+        if (typeof data.prefix === 'string') setPrefix(data.prefix);
+        if (typeof data.suffix === 'string') setSuffix(data.suffix);
+        if (typeof data.compression === 'string') setCompression(data.compression);
+        if (typeof data.watermarkText === 'string') setWatermarkText(data.watermarkText);
+        setJobs(restored);
+        if (interrupted > 0) {
+          setRecoveredCount(interrupted);
+          setNotice(`${interrupted} interrupted job${interrupted === 1 ? ' was' : 's were'} restored from the last session. Review and press Start Batch to continue.`);
+        } else {
+          setRecoveredCount(restored.filter((j) => j.status === 'waiting').length);
+          setNotice('Previous unfinished batch queue restored.');
+        }
+      } catch { /* no saved session or storage unavailable */ }
+    })();
+    return () => { alive = false; };
+  }, []);
+
+  // Persist unfinished queue state (not while a run is actively managed in-memory).
+  useEffect(() => {
+    if (running) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      if (cancelled || busyRef.current) return;
+      try {
+        const hasWork = jobs.some((j) => j.compatible && (j.status === 'waiting' || j.status === 'failed'));
+        if (hasWork) {
+          await saveDraftRecord(SESSION_KEY, {
+            interrupted: false,
+            op, prefix, suffix, compression, watermarkText, jobs,
+          });
+        } else if (!jobs.length) {
+          await deleteDraftRecord(SESSION_KEY);
+        }
+      } catch { /* storage full / unavailable */ }
+    }, 300);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [jobs, op, prefix, suffix, compression, watermarkText, running]);
 
   const addFiles = (list) => {
     const arr = Array.from(list || []).filter(Boolean);
     if (!arr.length) return;
+    setSummary(null);
+    setNotice('');
     setJobs((prev) => [
       ...prev,
-      ...arr.map((file) => ({
-        id: crypto.randomUUID(),
-        file,
-        status: currentOp.accept(file.name) ? 'waiting' : 'skipped',
-        error: currentOp.accept(file.name) ? '' : 'Incompatible format for selected operation',
-        outputs: [],
-      })),
+      ...arr.map((file) => {
+        const compatible = currentOp.accept(file.name);
+        return {
+          id: crypto.randomUUID(),
+          file,
+          compatible,
+          status: compatible ? 'waiting' : 'skipped',
+          error: compatible ? '' : 'Incompatible format for selected operation',
+          outputs: [],
+        };
+      }),
     ]);
   };
 
   const changeOp = (nextOp) => {
     setOp(nextOp);
-    const def = OPERATIONS.find((o) => o.id === nextOp);
-    setJobs((prev) => prev.map((j) => ({
-      ...j,
-      status: def?.accept(j.file.name) ? 'waiting' : 'skipped',
-      error: def?.accept(j.file.name) ? '' : 'Incompatible format for selected operation',
-      outputs: [],
-    })));
+    setSummary(null);
+    setJobs((prev) => prev.map((j) => {
+      const compatible = opAccepts(nextOp, j.file.name);
+      const keepDone = j.status === 'completed' && compatible;
+      return {
+        ...j,
+        compatible,
+        status: keepDone ? 'completed' : compatible ? 'waiting' : 'skipped',
+        error: compatible ? '' : 'Incompatible format for selected operation',
+        outputs: keepDone ? j.outputs : [],
+      };
+    }));
   };
 
   const move = (idx, dir) => setJobs((prev) => {
     const next = [...prev];
     const target = idx + dir;
-    if (target < 0 || target >= next.length) return prev;
+    if (target < 0 || target >= next.length) return next;
     [next[idx], next[target]] = [next[target], next[idx]];
     return next;
   });
 
   const startQueue = async (onlyFailed = false) => {
-    cancelRef.current = false;
-    pausedRef.current = false;
-    setPaused(false);
+    if (queueRef.current) return;
+    setNotice('');
+    setSummary(null);
+    setRecoveredCount(0);
+    const initial = jobsRef.current.map((j) => {
+      if (!onlyFailed) {
+        if (j.compatible && (j.status === 'cancelled' || j.status === 'failed')) return { ...j, status: 'waiting', error: '', outputs: [] };
+        return j;
+      }
+      return j;
+    });
+    setJobs(initial);
     setRunning(true);
-    const started = performance.now();
-    const list = jobs.map((j) => ({ ...j }));
+    setPaused(false);
+    setDurationMs(0);
+    const startedAt = performance.now();
+    const usedNames = new Set(libraryRef.current.map((f) => f.name));
+    usedNamesRef.current = usedNames;
+    const effectiveOp = op;
+    const opts = { compression, watermarkText };
 
-    for (let i = 0; i < list.length; i++) {
-      const job = list[i];
-      if (cancelRef.current) {
-        if (job.status === 'waiting' || (onlyFailed && job.status === 'failed')) {
-          setJobs((prev) => prev.map((x) => (x.id === job.id ? { ...x, status: 'cancelled' } : x)));
-        }
-        continue;
-      }
-      while (pausedRef.current && !cancelRef.current) {
-        await new Promise((r) => setTimeout(r, 150));
-      }
-      if (cancelRef.current) break;
+    // Mark session as interrupted until this run finishes cleanly.
+    try {
+      await saveDraftRecord(SESSION_KEY, { interrupted: true, op, prefix, suffix, compression, watermarkText, jobs: initial });
+    } catch { /* ignore */ }
 
-      if (!currentOp.accept(job.file.name)) continue;
-      if (onlyFailed ? job.status !== 'failed' : job.status === 'completed') continue;
-
-      setJobs((prev) => prev.map((x) => (x.id === job.id ? { ...x, status: 'processing', error: '' } : x)));
-      const outStem = `${prefix}${baseName(job.file.name)}${suffix}`;
-      try {
-        const outputs = await runSingle(op, job.file, { compression, watermarkText }, outStem);
+    const queue = runAdaptiveQueue({
+      jobs: initial,
+      onlyFailed,
+      worker: (job) => {
+        const outStem = `${prefix}${baseName(job.file.name)}${suffix}`;
+        return runSingle(effectiveOp, job.file, opts, outStem);
+      },
+      resolveNames: (outputs) => outputs.map((out) => {
+        const unique = resolveConflictName(out.name, usedNames);
+        usedNames.add(unique);
+        return { ...out, name: unique };
+      }),
+      onOutputs: async (outputs) => {
         for (const out of outputs) {
           if (onSave) await onSave(out);
         }
-        setJobs((prev) => prev.map((x) => (x.id === job.id ? { ...x, status: 'completed', outputs, error: '' } : x)));
-      } catch (err) {
-        setJobs((prev) => prev.map((x) => (x.id === job.id ? { ...x, status: 'failed', error: err?.message || 'Conversion failed' } : x)));
-      }
-    }
-    setDurationMs(performance.now() - started);
+      },
+      onJobUpdate: (updated) => {
+        setJobs((prev) => prev.map((j) => (j.id === updated.id ? { ...j, ...updated } : j)));
+      },
+      onProgress: (_summary, limit) => {
+        setConcurrency(limit);
+      },
+    });
+    queueRef.current = queue;
+
+    const { jobs: finalJobs, summary: finalSummary } = await queue.done;
+    queueRef.current = null;
+    const elapsed = performance.now() - startedAt;
+    setJobs(finalJobs);
+    setDurationMs(elapsed);
+    setSummary(finalSummary);
     setRunning(false);
     setPaused(false);
+    setConcurrency(0);
+
+    try {
+      const stillPending = finalJobs.some((j) => j.compatible && (j.status === 'waiting' || j.status === 'failed'));
+      if (stillPending) {
+        await saveDraftRecord(SESSION_KEY, { interrupted: false, op, prefix, suffix, compression, watermarkText, jobs: finalJobs });
+      } else {
+        await deleteDraftRecord(SESSION_KEY);
+      }
+    } catch { /* ignore */ }
   };
 
   const compatibleCount = jobs.filter((j) => currentOp.accept(j.file.name)).length;
@@ -218,13 +342,15 @@ export default function BatchConvert({ library = [], onSave, onClose }) {
     <div className="dv-workbench" role="dialog" aria-modal="true" aria-label="Batch Convert">
       <header>
         <div>
-          <small>DOCVIEWER · 100% OFFLINE</small>
+          <small>DOCVIEWER • 100% OFFLINE</small>
           <h1>Batch Convert</h1>
         </div>
         <button aria-label="Close" disabled={running} onClick={onClose}><X /></button>
       </header>
       <main>
-        <p className="dv-work-local">All selected files are processed sequentially on this device without uploading anything.</p>
+        <p className="dv-work-local">All selected files are processed on this device without uploading anything. Up to 4 files run concurrently with automatic pacing; slow or failing jobs reduce concurrency automatically.</p>
+
+        {notice && <div className="dv-compare-warn" role="status">{notice}</div>}
 
         <div className="dv-work-options">
           <label className="dv-field">
@@ -246,8 +372,9 @@ export default function BatchConvert({ library = [], onSave, onClose }) {
               Compression
               <select value={compression} disabled={running} onChange={(e) => setCompression(e.target.value)}>
                 <option value="lossless">Lossless (keeps text)</option>
-                <option value="high">High Quality</option>
+                <option value="low">Low compression (Best quality)</option>
                 <option value="recommended">Balanced</option>
+                <option value="high">High compression</option>
                 <option value="extreme">Extreme</option>
               </select>
             </label>
@@ -283,8 +410,20 @@ export default function BatchConvert({ library = [], onSave, onClose }) {
 
         {jobs.length > 0 && (
           <div className="dv-sheet-note" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-            <span>Selected: <strong>{jobs.length}</strong> · Compatible: <strong>{compatibleCount}</strong> · Skipped: <strong>{unsupportedCount}</strong></span>
-            <span>Total: <strong>{formatSize(totalBytes)}</strong>{durationMs > 0 ? ` · ${(durationMs / 1000).toFixed(1)}s` : ''}</span>
+            <span>Selected: <strong>{jobs.length}</strong> • Compatible: <strong>{compatibleCount}</strong> • Skipped: <strong>{unsupportedCount}</strong></span>
+            <span>Total: <strong>{formatSize(totalBytes)}</strong>{durationMs > 0 ? ` • ${(durationMs / 1000).toFixed(1)}s` : ''}{running && concurrency ? ` • Workers: ${concurrency}` : ''}</span>
+          </div>
+        )}
+
+        {summary && !running && (
+          <div className="dv-compare-warn" role="status" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 4 }}>
+            <strong>Batch summary: {summary.completed} completed, {summary.failed} failed, {summary.cancelled} cancelled, {summary.skipped} skipped</strong>
+            <small>
+              Duration {(summary.durationMs / 1000).toFixed(2)}s • {summary.totalOutputs} output file{summary.totalOutputs === 1 ? '' : 's'} ({formatSize(summary.outputBytes)}) from {formatSize(summary.inputBytes)}
+              {summary.completed > 0 ? ` • avg ${(summary.durationMs / summary.completed).toFixed(0)} ms/file` : ''}
+              {recoveredCount > 0 ? ` • includes ${recoveredCount} recovered job${recoveredCount === 1 ? '' : 's'}` : ''}
+            </small>
+            {summary.failed > 0 && <small>Failed jobs keep the queue alive; use Retry Failed to run only those files again.</small>}
           </div>
         )}
 
@@ -292,14 +431,30 @@ export default function BatchConvert({ library = [], onSave, onClose }) {
           {jobs.map((job, i) => {
             const meta = STATUS_META[job.status] || STATUS_META.waiting;
             const StatusIcon = meta.Icon;
+            const canCancel = running && (job.status === 'processing' || job.status === 'waiting');
             return (
               <div className="dv-work-file" key={job.id}>
                 <StatusIcon size={18} color={meta.color} />
                 <div>
                   <strong>{job.file.name}</strong>
-                  <small>{formatSize(job.file.size)} · {meta.label}{job.error ? ` — ${job.error}` : ''}</small>
+                  <small>{formatSize(job.file.size)} • {meta.label}{job.error ? ` — ${job.error}` : ''}{job.outputs?.[0] && job.outputs[0].name !== job.file.name ? ` → ${job.outputs.map((o) => o.name).join(', ')}` : ''}</small>
                 </div>
                 <div className="dv-work-file-actions">
+                  {canCancel && (
+                    <button
+                      type="button"
+                      aria-label={`Cancel ${job.file.name}`}
+                      title="Cancel this file"
+                      onClick={() => {
+                        queueRef.current?.cancelJob(job.id);
+                        if (job.status === 'waiting') {
+                          setJobs((prev) => prev.map((x) => (x.id === job.id ? { ...x, status: 'cancelled', error: 'Cancelled' } : x)));
+                        }
+                      }}
+                    >
+                      <Ban size={15} />
+                    </button>
+                  )}
                   {!running && (
                     <>
                       <button type="button" aria-label="Move up" disabled={i === 0} onClick={() => move(i, -1)}><ArrowUp size={15} /></button>
@@ -339,10 +494,33 @@ export default function BatchConvert({ library = [], onSave, onClose }) {
       <footer>
         {running ? (
           <div className="dv-work-row" style={{ width: '100%' }}>
-            <button type="button" className="dv-secondary" style={{ flex: 1 }} onClick={() => { pausedRef.current = !pausedRef.current; setPaused(pausedRef.current); }}>
+            <button
+              type="button"
+              className="dv-secondary"
+              style={{ flex: 1 }}
+              onClick={() => {
+                const q = queueRef.current;
+                if (!q) return;
+                if (q.isPaused()) {
+                  q.resume();
+                  setPaused(false);
+                } else {
+                  q.pause();
+                  setPaused(true);
+                }
+              }}
+            >
               {paused ? <><Play size={17} /> Resume</> : <><Pause size={17} /> Pause</>}
             </button>
-            <button type="button" className="dv-primary" style={{ flex: 1, background: '#FF5C66' }} onClick={() => { cancelRef.current = true; }}>
+            <button
+              type="button"
+              className="dv-primary"
+              style={{ flex: 1, background: '#FF5C66' }}
+              onClick={() => {
+                queueRef.current?.cancelAll();
+                setJobs((prev) => prev.map((j) => (j.status === 'waiting' ? { ...j, status: 'cancelled', error: 'Cancelled' } : j)));
+              }}
+            >
               Cancel All
             </button>
           </div>

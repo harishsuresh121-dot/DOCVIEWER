@@ -1,7 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Eraser, Highlighter, Info, PenLine, Strikethrough, Type, Underline, Undo2 } from 'lucide-react';
 import { openPdf, renderPage } from './pdfRender';
 import { useI18n } from './i18n';
+import { drafts, DRAFT_KEYS, debounce } from './drafts';
 
 export default function PdfEditor({ file, mode, edits, onChange }) {
   const { t } = useI18n();
@@ -10,7 +11,44 @@ export default function PdfEditor({ file, mode, edits, onChange }) {
   const [text, setText] = useState(''), [fontSize, setFontSize] = useState(14), [color, setColor] = useState(mode === 'annotate' ? '#ffcf00' : '#111111');
   const [action, setAction] = useState(mode === 'annotate' ? 'highlight' : mode === 'fill-sign' ? 'draw' : mode === 'edit-text' ? 'replace' : 'text');
   const [draft, setDraft] = useState(null);
+  const [pendingDraft, setPendingDraft] = useState(null);
+  const [draftReady, setDraftReady] = useState(false);
   const canvasRef = useRef(null), start = useRef(null), gesture = useRef(null);
+  const draftKey = useMemo(() => (file ? DRAFT_KEYS.annotations(mode, file) : ''), [file, mode]);
+
+  // Offer recovery of unsaved annotations for this exact file/editor mode.
+  useEffect(() => {
+    setDraftReady(false);
+    setPendingDraft(null);
+    if (!draftKey) return;
+    const saved = drafts.load(draftKey);
+    const savedEdits = saved?.data?.edits;
+    if (savedEdits && Object.values(savedEdits).some((marks) => Array.isArray(marks) && marks.length)) {
+      setPendingDraft({ edits: savedEdits, savedAt: saved.savedAt || Date.now() });
+    }
+    setDraftReady(true);
+  }, [draftKey]);
+
+  const saveDraft = useMemo(
+    () => debounce((key, nextEdits) => {
+      if (!key) return;
+      if (Object.values(nextEdits || {}).some((marks) => Array.isArray(marks) && marks.length)) {
+        drafts.save(key, { edits: nextEdits });
+      } else {
+        drafts.remove(key);
+      }
+    }, 300),
+    [],
+  );
+
+  // Autosave annotation edits while editing (never while a recovery prompt is pending).
+  useEffect(() => {
+    if (!draftReady || !draftKey || pendingDraft) return undefined;
+    saveDraft(draftKey, edits);
+    return undefined;
+  }, [edits, draftKey, draftReady, pendingDraft, saveDraft]);
+
+  useEffect(() => () => saveDraft.cancel(), [saveDraft]);
   useEffect(() => {
     let alive = true, loaded;
     openPdf(file).then(d => { loaded=d; if(alive)setDoc(d); else d.destroy(); }).catch(e=>alive&&setError(e.message));
@@ -42,6 +80,14 @@ export default function PdfEditor({ file, mode, edits, onChange }) {
   const up=e=>{if(!start.current)return;let mark=gesture.current;if(action==='text'){mark={...mark,x:start.current[0],y:start.current[1]};if(!text.trim()){start.current=null;setDraft(null);return;}}if(action==='replace'&&!text.trim()){start.current=null;setDraft(null);return;}if(['underline','strike'].includes(action)&&mark.w<0.01){start.current=null;setDraft(null);return;}if(['highlight','replace'].includes(action)&&(mark.w<0.005||mark.h<0.005)){start.current=null;setDraft(null);return;}add(mark);start.current=null;setDraft(null);};
   return <div className="dv-editor">
     {error&&<p role="alert" className="dv-tool-error">{error}</p>}
+    {pendingDraft&&<div className="dv-compare-warn" role="status" style={{flexDirection:'column',alignItems:'flex-start',gap:6}}>
+      <strong>Unsaved annotation draft found</strong>
+      <small>Saved {new Date(pendingDraft.savedAt).toLocaleString()} for this file. Restore it or discard it?</small>
+      <div className="dv-work-row">
+        <button type="button" className="dv-primary" onClick={()=>{onChange(pendingDraft.edits);setPendingDraft(null);}}>Restore Draft</button>
+        <button type="button" className="dv-secondary" onClick={()=>{if(draftKey)drafts.remove(draftKey);setPendingDraft(null);}}>Discard Draft</button>
+      </div>
+    </div>}
     <div className="dv-editor-info" role="note">
       <Info size={18} />
       <span>{t('work.editorNote')}</span>

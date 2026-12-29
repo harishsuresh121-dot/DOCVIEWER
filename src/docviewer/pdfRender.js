@@ -426,31 +426,155 @@ export async function pdfToWord(file, progress = () => {}, mode = 'editable') {
     return blob;
   } finally { await source.destroy(); }
 }
-export async function compressPdf(file, level = 'recommended', progress = () => {}) {
+const COMPRESS_PROFILES = {
+  low: { scale: 1.9, quality: 0.88 },
+  high: { scale: 1.65, quality: 0.78 },
+  recommended: { scale: 1.25, quality: 0.65 },
+  extreme: { scale: 0.95, quality: 0.42 },
+};
+
+async function rasterCompress(source, profile, progress = () => {}) {
+  const out = await PDFDocument.create();
+  for (let n = 1; n <= source.numPages; n++) {
+    progress(n, source.numPages);
+    const { canvas, width, height } = await renderPage(source, n, profile.scale);
+    try {
+      const image = await out.embedJpg(await (await canvasBlob(canvas, 'image/jpeg', profile.quality)).arrayBuffer());
+      out.addPage([width, height]).drawImage(image, { x: 0, y: 0, width, height });
+    } finally {
+      canvas.width = canvas.height = 0;
+    }
+  }
+  return pdfBlob(await out.save());
+}
+
+/**
+ * Compress a PDF with honest reporting and optional target byte size.
+ * Always tries lossless QPDF first for 'lossless' or 'target' mode so searchable text is preserved when possible.
+ */
+export async function compressPdfWithReport(file, level = 'recommended', progress = () => {}, options = {}) {
+  const originalSize = file.size || 0;
+  const targetBytes = level === 'target' ? Math.max(1024, Number(options.targetBytes) || 0) : 0;
+
   if (level === 'lossless') {
     progress(1, 1);
     const { processQpdf } = await import('./qpdf');
     const blob = await processQpdf(file, 'compress');
-    return blob.size < file.size ? blob : file;
+    const keptOriginal = blob.size >= originalSize;
+    const finalBlob = keptOriginal ? file : blob;
+    return {
+      blob: finalBlob,
+      originalSize,
+      compressedSize: finalBlob.size,
+      savedBytes: Math.max(0, originalSize - finalBlob.size),
+      savedPercent: originalSize > 0 ? Math.max(0, Math.round((1 - finalBlob.size / originalSize) * 100)) : 0,
+      losslessUsed: true,
+      targetBytes: 0,
+      achievedTarget: true,
+      note: keptOriginal ? 'This file is already optimized with lossless compression. Original kept unchanged.' : '',
+    };
   }
-  const source = await openPdf(file);
-  const out = await PDFDocument.create();
-  const profile = level === 'extreme'
-    ? { scale: 0.95, quality: 0.42 }
-    : level === 'high'
-      ? { scale: 1.75, quality: 0.82 }
-      : { scale: 1.25, quality: 0.65 };
-  try {
-    for (let n = 1; n <= source.numPages; n++) {
-      progress(n, source.numPages);
-      const { canvas, width, height } = await renderPage(source, n, profile.scale);
-      const image = await out.embedJpg(await (await canvasBlob(canvas, 'image/jpeg', profile.quality)).arrayBuffer());
-      out.addPage([width, height]).drawImage(image, { x: 0, y: 0, width, height });
-      canvas.width = canvas.height = 0;
+
+  if (level === 'target' && targetBytes > 0) {
+    if (originalSize <= targetBytes) {
+      progress(1, 1);
+      return {
+        blob: file,
+        originalSize,
+        compressedSize: originalSize,
+        savedBytes: 0,
+        savedPercent: 0,
+        losslessUsed: true,
+        targetBytes,
+        achievedTarget: true,
+        note: 'File is already within the requested target size; original kept unchanged.',
+      };
     }
-    const blob = pdfBlob(await out.save());
-    return blob.size < file.size ? blob : file;
-  } finally { await source.destroy(); }
+    // 1. Try lossless first to preserve searchable text if it already meets the target.
+    try {
+      const { processQpdf } = await import('./qpdf');
+      const losslessBlob = await processQpdf(file, 'compress');
+      if (losslessBlob.size <= targetBytes && losslessBlob.size < originalSize) {
+        progress(1, 1);
+        return {
+          blob: losslessBlob,
+          originalSize,
+          compressedSize: losslessBlob.size,
+          savedBytes: originalSize - losslessBlob.size,
+          savedPercent: Math.round((1 - losslessBlob.size / originalSize) * 100),
+          losslessUsed: true,
+          targetBytes,
+          achievedTarget: true,
+          note: 'Target size met losslessly — searchable text preserved.',
+        };
+      }
+    } catch { /* fall through to adaptive raster profiles */ }
+
+    const source = await openPdf(file);
+    try {
+      const ladder = [
+        { scale: 1.65, quality: 0.78 },
+        { scale: 1.3, quality: 0.65 },
+        { scale: 1.05, quality: 0.5 },
+        { scale: 0.85, quality: 0.38 },
+        { scale: 0.7, quality: 0.28 },
+      ];
+      let best = file;
+      let achieved = false;
+      for (const step of ladder) {
+        const candidate = await rasterCompress(source, step, progress);
+        if (candidate.size < best.size) best = candidate;
+        if (candidate.size <= targetBytes) {
+          achieved = true;
+          best = candidate;
+          break;
+        }
+      }
+      const keptOriginal = best === file;
+      return {
+        blob: best,
+        originalSize,
+        compressedSize: best.size,
+        savedBytes: Math.max(0, originalSize - best.size),
+        savedPercent: originalSize > 0 ? Math.max(0, Math.round((1 - best.size / originalSize) * 100)) : 0,
+        losslessUsed: false,
+        targetBytes,
+        achievedTarget: achieved,
+        note: achieved
+          ? 'Target size achieved by optimizing page images. Choose Lossless to keep searchable text.'
+          : keptOriginal
+            ? 'Could not reach target size without severe quality loss; original kept unchanged.'
+            : 'Closest acceptable size produced without severe distortion; target size could not be met fully.',
+      };
+    } finally {
+      await source.destroy();
+    }
+  }
+
+  const profile = COMPRESS_PROFILES[level] || COMPRESS_PROFILES.recommended;
+  const source = await openPdf(file);
+  try {
+    const blob = await rasterCompress(source, profile, progress);
+    const keptOriginal = blob.size >= originalSize;
+    const finalBlob = keptOriginal ? file : blob;
+    return {
+      blob: finalBlob,
+      originalSize,
+      compressedSize: finalBlob.size,
+      savedBytes: Math.max(0, originalSize - finalBlob.size),
+      savedPercent: originalSize > 0 ? Math.max(0, Math.round((1 - finalBlob.size / originalSize) * 100)) : 0,
+      losslessUsed: false,
+      targetBytes: 0,
+      achievedTarget: true,
+      note: keptOriginal ? 'This file is already smaller than the re-encoded output. Original kept unchanged.' : '',
+    };
+  } finally {
+    await source.destroy();
+  }
+}
+
+export async function compressPdf(file, level = 'recommended', progress = () => {}, options = {}) {
+  return (await compressPdfWithReport(file, level, progress, options)).blob;
 }
 export async function editPdf(file, edits, progress = () => {}) {
   const source = await PDFDocument.load(await file.arrayBuffer());

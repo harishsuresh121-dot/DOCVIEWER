@@ -87,6 +87,10 @@ export function buildValidationReport({
   missingFonts = [],
   imageCount = null,
   expectedImages = null,
+  blankPages = null,
+  clippedItems = null,
+  inspectedPages = null,
+  truncated = false,
 }) {
   const warnings = [];
   if (signature && !signature.valid) warnings.push(signature.reason);
@@ -103,14 +107,41 @@ export function buildValidationReport({
   if (expectedImages != null && imageCount != null && imageCount < expectedImages) {
     warnings.push(`Embedded image count decreased: ${expectedImages} → ${imageCount}.`);
   }
+  if (clippedItems != null && clippedItems > 0) {
+    warnings.push(`${clippedItems} text item(s) extend beyond the page boundary and may be clipped.`);
+  }
+  if (blankPages != null && blankPages > 0) {
+    warnings.push(`${blankPages} output page${blankPages === 1 ? ' is' : 's are'} blank (checked by text and image content).`);
+  }
   return {
     ok: Boolean(signature?.valid !== false) && (!textReport.verified || textReport.tokenRecall >= 0.5),
+    status: classifyConversionStatus({
+      signature,
+      warnings,
+      textReport,
+    }),
     signature: signature || null,
     pageMatch: expectedPages == null || actualPages == null ? null : expectedPages === actualPages,
     expectedPages,
     actualPages,
     text: textReport,
     missingFonts,
+    imageCount,
+    expectedImages,
+    blankPages,
+    clippedItems,
+    inspectedPages,
+    truncated,
     warnings,
   };
+}
+
+/**
+ * Honest human-readable conversion outcome status without fabricated accuracy scores.
+ */
+export function classifyConversionStatus({ signature = null, warnings = [], textReport = null } = {}) {
+  if (signature && !signature.valid) return 'Conversion Failed';
+  if (textReport?.verified && textReport.tokenRecall < 0.8) return 'Manual Review Recommended';
+  if (Array.isArray(warnings) && warnings.length > 0) return 'Completed with Warnings';
+  return 'Conversion Successful';
 }

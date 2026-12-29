@@ -2,11 +2,7 @@ import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 
 import { Home, Clock, Settings as SettingsIcon, Wrench, Plus, ScanLine, FilePlus2, ImagePlus, FolderPlus, Upload } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import HomeScreen from './HomeScreen';
-import RecentScreen from './RecentScreen';
-import SettingsScreen from './SettingsScreen';
-import ToolsScreen from './ToolsScreen';
 import PermissionScreen from './PermissionScreen';
-import ViewerModal from './ViewerModal';
 import {
   ConfirmDialog,
   CreatePdfSheet,
@@ -19,7 +15,6 @@ import {
   StorageSheet,
 } from './Sheets';
 import { FileIcon } from './FileIcon';
-import ScannerSheet from './ScannerSheet';
 import {
   deleteFile,
   deleteFolderRecord,
@@ -36,17 +31,22 @@ import {
   shareFile,
   shareText,
 } from './store';
-import { imagesToPdf, textToPdf } from './pdfTools';
+import { validRename } from './fileNames';
 import { getLang, useI18n } from './i18n';
 import AppLogo, { APP_LOGOS, DEFAULT_APP_LOGO } from './AppLogo';
 import { applyAppearance, getPrefs, recordToolUsage, savePrefs, haptic } from './prefs';
 import { clearThumbnailCache, dropThumbnail } from './thumbnails';
+import { drafts, DRAFT_KEYS } from './drafts';
 import './docviewer.css';
 
 const ToolWorkbench = lazy(() => import('./ToolWorkbench'));
 const BatchConvert = lazy(() => import('./BatchConvert'));
 const OcrTool = lazy(() => import('./OcrTool'));
-import { validRename } from './pdfOperations';
+const RecentScreen = lazy(() => import('./RecentScreen'));
+const SettingsScreen = lazy(() => import('./SettingsScreen'));
+const ToolsScreen = lazy(() => import('./ToolsScreen'));
+const ViewerModal = lazy(() => import('./ViewerModal'));
+const ScannerSheet = lazy(() => import('./ScannerSheet'));
 
 const MAX_FILE_SIZE = 80 * 1024 * 1024;
 
@@ -234,7 +234,7 @@ export default function App() {
     const timer = setTimeout(() => {
       setShowSplash(false);
       if (localStorage.getItem('docviewer-onboarded') !== '1') setShowPermission(true);
-    }, 2000);
+    }, 500);
     return () => clearTimeout(timer);
   }, []);
 
@@ -253,6 +253,7 @@ export default function App() {
           localStorage.setItem('docviewer-seeded', '1');
           try {
             // Sample files are always in English: jsPDF's built-in fonts cannot shape Indic scripts.
+            const { textToPdf } = await import('./pdfTools');
             const welcome = await textToPdf({
               title: 'Welcome to DOCVIEWER',
               body:
@@ -629,6 +630,7 @@ export default function App() {
     setScannerOpen(false);
     setBusy(t('busy.buildingScan'));
     try {
+      const { imagesToPdf } = await import('./pdfTools');
       const blob = await imagesToPdf(pageBlobs, t('filename.scannedDocument'));
       const record = await makeFileRecord(
         new File([blob], `${t('filename.scanPrefix')} ${scanStamp()}.pdf`, { type: 'application/pdf' }),
@@ -647,17 +649,21 @@ export default function App() {
   async function handleCreatePdf({ title, body }) {
     setBusy(t('busy.creatingPdf'));
     try {
+      const { textToPdf } = await import('./pdfTools');
       const blob = await textToPdf({ title, body });
       const record = await makeFileRecord(new File([blob], `${title}.pdf`, { type: 'application/pdf' }));
       await saveFile(record);
+      drafts.remove(DRAFT_KEYS.createPdf);
       setFiles((previous) => [record, ...previous]);
       setCreatePdf(false);
       setBusy('');
       openFile(record);
       notify(t('toast.pdfCreated'));
+      return true;
     } catch (error) {
       setBusy('');
       notify(error.message || t('toast.pdfFailed'));
+      return false;
     }
   }
 
@@ -666,12 +672,15 @@ export default function App() {
       const safeName = `${title.replace(/\.txt$/i, '')}.txt`;
       const record = await makeFileRecord(new File([body], safeName, { type: 'text/plain' }));
       await saveFile(record);
+      drafts.remove(DRAFT_KEYS.createTxt);
       setFiles((previous) => [record, ...previous]);
       setCreateTxt(false);
       openFile(record);
       notify(t('toast.txtCreated'));
+      return true;
     } catch (error) {
       notify(error.message || t('toast.openFailed'));
+      return false;
     }
   }
 
@@ -1092,10 +1101,13 @@ export default function App() {
       )}
 
       {tab === 'tools' && (
-        <ToolsScreen onTool={runTool} />
+        <Suspense fallback={<div className="dv-busy"><span className="dv-spinner" /></div>}>
+          <ToolsScreen onTool={runTool} />
+        </Suspense>
       )}
 
       {tab === 'recent' && (
+        <Suspense fallback={<div className="dv-busy"><span className="dv-spinner" /></div>}>
         <RecentScreen
           files={files}
           folders={folders}
@@ -1126,9 +1138,11 @@ export default function App() {
             setQuery('');
           }}
         />
+        </Suspense>
       )}
 
       {tab === 'settings' && (
+        <Suspense fallback={<div className="dv-busy"><span className="dv-spinner" /></div>}>
         <SettingsScreen
           awake={awake}
           theme={theme}
@@ -1156,6 +1170,7 @@ export default function App() {
           folders={folders}
           notify={notify}
         />
+        </Suspense>
       )}
 
       <BottomNav tab={tab} onChange={changeTab} />
@@ -1320,21 +1335,27 @@ export default function App() {
       {showPermission && <PermissionScreen onAllow={allowAccess} onClose={closePermission} />}
 
       {viewer && (
-        <ViewerModal
-          file={viewer}
-          onClose={() => setViewer(null)}
-          onStar={starFile}
-          onTrash={trashFile}
-          onRename={beginRename}
-          onProgress={updateProgress}
-          notify={notify}
-          readingProgress={prefs.readingProgress}
-        />
+        <Suspense fallback={<div className="dv-busy"><span className="dv-spinner" /></div>}>
+          <ViewerModal
+            file={viewer}
+            onClose={() => setViewer(null)}
+            onStar={starFile}
+            onTrash={trashFile}
+            onRename={beginRename}
+            onProgress={updateProgress}
+            notify={notify}
+            readingProgress={prefs.readingProgress}
+          />
+        </Suspense>
       )}
 
-      {createPdf && <CreatePdfSheet onClose={() => setCreatePdf(false)} onCreate={handleCreatePdf} busy={Boolean(busy)} />}
-      {createTxt && <CreateTextSheet onClose={() => setCreateTxt(false)} onCreate={handleCreateTxt} busy={Boolean(busy)} />}
-      {scannerOpen && <ScannerSheet onClose={() => setScannerOpen(false)} onSave={saveScannedPages} />}
+      {createPdf && <CreatePdfSheet draftKey={DRAFT_KEYS.createPdf} onClose={() => setCreatePdf(false)} onCreate={handleCreatePdf} busy={Boolean(busy)} />}
+      {createTxt && <CreateTextSheet draftKey={DRAFT_KEYS.createTxt} onClose={() => setCreateTxt(false)} onCreate={handleCreateTxt} busy={Boolean(busy)} />}
+      {scannerOpen && (
+        <Suspense fallback={<div className="dv-busy"><span className="dv-spinner" /></div>}>
+          <ScannerSheet onClose={() => setScannerOpen(false)} onSave={saveScannedPages} />
+        </Suspense>
+      )}
       {recycleOpen && (
         <RecycleSheet
           items={trash}

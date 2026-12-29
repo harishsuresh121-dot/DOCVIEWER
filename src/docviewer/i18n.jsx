@@ -1,31 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import en from './locales/en.json';
-import hi from './locales/hi.json';
-import ta from './locales/ta.json';
-import te from './locales/te.json';
-import kn from './locales/kn.json';
-import ml from './locales/ml.json';
-import bn from './locales/bn.json';
-import mr from './locales/mr.json';
-import gu from './locales/gu.json';
-import pa from './locales/pa.json';
-import or from './locales/or.json';
-import as from './locales/as.json';
-import ur from './locales/ur.json';
-import sd from './locales/sd.json';
-import ks from './locales/ks.json';
-import sa from './locales/sa.json';
-import mai from './locales/mai.json';
-import doi from './locales/doi.json';
-import kok from './locales/kok.json';
-import ne from './locales/ne.json';
-import brx from './locales/brx.json';
-import mni from './locales/mni.json';
-import sat from './locales/sat.json';
 
 /**
  * Interface languages: English + the 22 languages listed in the Eighth Schedule of the
- * Constitution of India. `native` is what the picker shows to speakers of that language.
+ * Constitution of India. English is bundled synchronously for instant zero-flash startup;
+ * all 22 additional locales load lazily from local precached chunks (100% offline).
  */
 export const LANGUAGES = [
   { code: 'en', native: 'English', english: 'English' },
@@ -48,12 +27,38 @@ export const LANGUAGES = [
   { code: 'sd', native: 'سنڌي', english: 'Sindhi' },
   { code: 'kok', native: 'कोंकणी', english: 'Konkani' },
   { code: 'doi', native: 'डोगरी', english: 'Dogri' },
-  { code: 'mni', native: 'ꯃꯤꯇꯩꯂꯣꯟ' , english: 'Manipuri' },
+  { code: 'mni', native: 'ꯃꯤꯇꯩꯂꯣꯟ', english: 'Manipuri' },
   { code: 'brx', native: 'बड़ो', english: 'Bodo' },
   { code: 'sa', native: 'संस्कृतम्', english: 'Sanskrit' },
 ];
 
-const LOCALES = { en, hi, bn, mr, te, ta, gu, ur, kn, or, ml, pa, as, mai, sat, ks, ne, sd, kok, doi, mni, brx, sa };
+const LOCALE_LOADERS = {
+  hi: () => import('./locales/hi.json'),
+  bn: () => import('./locales/bn.json'),
+  mr: () => import('./locales/mr.json'),
+  te: () => import('./locales/te.json'),
+  ta: () => import('./locales/ta.json'),
+  gu: () => import('./locales/gu.json'),
+  ur: () => import('./locales/ur.json'),
+  kn: () => import('./locales/kn.json'),
+  or: () => import('./locales/or.json'),
+  ml: () => import('./locales/ml.json'),
+  pa: () => import('./locales/pa.json'),
+  as: () => import('./locales/as.json'),
+  mai: () => import('./locales/mai.json'),
+  sat: () => import('./locales/sat.json'),
+  ks: () => import('./locales/ks.json'),
+  ne: () => import('./locales/ne.json'),
+  sd: () => import('./locales/sd.json'),
+  kok: () => import('./locales/kok.json'),
+  doi: () => import('./locales/doi.json'),
+  mni: () => import('./locales/mni.json'),
+  brx: () => import('./locales/brx.json'),
+  sa: () => import('./locales/sa.json'),
+};
+
+const SUPPORTED = new Set(['en', ...Object.keys(LOCALE_LOADERS)]);
+const LOADED_LOCALES = { en };
 const RTL = new Set(['ur', 'sd', 'ks']);
 const STORAGE_KEY = 'docviewer-lang';
 
@@ -62,15 +67,16 @@ export const isRtl = (code) => RTL.has(code);
 export const dirOf = (code) => (RTL.has(code) ? 'rtl' : 'ltr');
 
 let activeLang = 'en';
+let langRequestId = 0;
 
 function readStoredLang() {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved && LOCALES[saved]) return saved;
+    if (saved && SUPPORTED.has(saved)) return saved;
     const preferred = navigator.languages?.length ? navigator.languages : [navigator.language || 'en'];
     for (const tag of preferred) {
       const base = String(tag).toLowerCase().split(/[-_]/)[0];
-      if (LOCALES[base]) return base;
+      if (SUPPORTED.has(base)) return base;
     }
   } catch {
     /* Private mode or storage disabled: fall back to English. */
@@ -84,9 +90,19 @@ function applyDocumentLang(code) {
   document.documentElement.dir = dirOf(code);
 }
 
+async function ensureLocale(code) {
+  if (LOADED_LOCALES[code]) return LOADED_LOCALES[code];
+  const loader = LOCALE_LOADERS[code];
+  if (!loader) return en;
+  const mod = await loader();
+  const table = mod?.default || mod;
+  LOADED_LOCALES[code] = table;
+  return table;
+}
+
 /** Translate a key for the active language. `vars` may be an object or an array. */
 export function translate(key, vars) {
-  const table = LOCALES[activeLang] || en;
+  const table = LOADED_LOCALES[activeLang] || en;
   let text = table[key];
   if (typeof text !== 'string' || !text) text = en[key];
   if (typeof text !== 'string') return key;
@@ -116,9 +132,32 @@ export function I18nProvider({ children }) {
     applyDocumentLang(initial);
     return initial;
   });
+  const [version, setVersion] = useState(0);
 
-  const setLang = useCallback((next) => {
-    if (!LOCALES[next]) return;
+  // Load saved non-English locale lazily right after first paint so cold boot stays minimal.
+  useEffect(() => {
+    if (lang === 'en' || LOADED_LOCALES[lang]) return undefined;
+    let alive = true;
+    ensureLocale(lang)
+      .then(() => {
+        if (alive) setVersion((v) => v + 1);
+      })
+      .catch(() => {
+        /* Falls back silently to English until available. */
+      });
+    return () => { alive = false; };
+  }, [lang]);
+
+  const setLang = useCallback(async (next) => {
+    if (!SUPPORTED.has(next)) return;
+    const requestId = ++langRequestId;
+    try {
+      await ensureLocale(next);
+    } catch {
+      /* Chunk unavailable: keep the current working language. */
+      return;
+    }
+    if (requestId !== langRequestId) return;
     activeLang = next;
     applyDocumentLang(next);
     try {
@@ -127,6 +166,7 @@ export function I18nProvider({ children }) {
       /* Preference simply won't persist. */
     }
     setLangState(next);
+    setVersion((v) => v + 1);
   }, []);
 
   useEffect(() => {
@@ -134,7 +174,7 @@ export function I18nProvider({ children }) {
     applyDocumentLang(lang);
   }, [lang]);
 
-  const t = useCallback((key, vars) => translate(key, vars), [lang]);
+  const t = useCallback((key, vars) => translate(key, vars), [lang, version]);
   const dir = dirOf(lang);
   const value = useMemo(() => ({ lang, dir, setLang, t }), [lang, dir, setLang, t]);
 
