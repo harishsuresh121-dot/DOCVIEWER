@@ -67,19 +67,7 @@ try {
   check('App reloads with the network disabled', true);
   await nav(4);
   check('No fake rating control', await evaluate(`!document.querySelector('[aria-label="Rate DOCVIEWER"]')`));
-  await byText('.dv-setting-row strong', 'Feedback');
-  check('Feedback sheet opens with disabled send', await evaluate(`document.querySelector('.dv-sheet .dv-primary').disabled`));
-  await input('.dv-message', 'My offline feedback');
-  if (await evaluate(`document.querySelector('.dv-sheet .dv-primary').disabled`)) {
-    // Placeholder .env: feedback setup is explained instead of silently failing.
-    check('Unconfigured feedback explains that Supabase is not connected', (await evaluate(`document.querySelector('.dv-sheet .dv-fineprint')?.textContent || ''`)).includes('not connected yet'));
-    await click('.dv-sheet-head > button');
-  } else {
-    await click('.dv-sheet .dv-primary');
-    await wait(`!document.querySelector('.dv-sheet')`);
-    check('Offline feedback is queued locally for later delivery', await evaluate(`JSON.parse(localStorage.getItem('docviewer-feedback-outbox')||'[]').some(x=>x.message==='My offline feedback')`));
-  }
-  check('Feedback no longer creates a local text note', !(await records()).some(f=>String(f.name).startsWith('Feedback note ')));
+  check('Feedback row removed as requested', await evaluate(`![...document.querySelectorAll('.dv-setting-row strong')].some(e => e.textContent.trim() === 'Feedback')`));
   await nav(0);
   await byText('.dv-quick-action', 'Create PDF');
   await wait(`!!document.querySelector('.dv-sheet input')`);

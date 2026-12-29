@@ -209,15 +209,17 @@ export const BUNDLED_FONT_CATALOG = [
 const BUNDLED_OFFLINE_FONTS = new Set([...Object.keys(BUNDLED_FONT_FILES), 'manrope']);
 
 const SUBSTITUTION_NOTES = {
-  arial: 'Proprietary font unavailable offline; embedded metric-compatible Liberation Sans.',
-  helvetica: 'Embedded metric-compatible Liberation Sans.',
-  'times new roman': 'Proprietary font unavailable offline; embedded metric-compatible Liberation Serif.',
-  times: 'Embedded metric-compatible Liberation Serif.',
-  calibri: 'Proprietary font unavailable offline; embedded metric-compatible Carlito.',
-  cambria: 'Proprietary font unavailable offline; embedded metric-compatible Caladea.',
-  aptos: 'Proprietary font unavailable offline; embedded metric-compatible Carlito.',
-  'courier new': 'Proprietary font unavailable offline; embedded metric-compatible Liberation Mono.',
-  georgia: 'Proprietary font unavailable offline; embedded Caladea.',
+  arial: 'Original font unavailable. Liberation Sans is available as a compatible replacement. Import the original font or switch to Compatible Mode to continue.',
+  helvetica: 'Original font unavailable. Liberation Sans is available as a compatible replacement. Import the original font or switch to Compatible Mode to continue.',
+  'times new roman': 'Original font unavailable. Liberation Serif is available as a compatible replacement. Import the original font or switch to Compatible Mode to continue.',
+  times: 'Original font unavailable. Liberation Serif is available as a compatible replacement. Import the original font or switch to Compatible Mode to continue.',
+  calibri: 'Original font unavailable. Carlito is available as a compatible replacement. Import the original font or switch to Compatible Mode to continue.',
+  cambria: 'Original font unavailable. Caladea is available as a compatible replacement. Import the original font or switch to Compatible Mode to continue.',
+  aptos: 'Original font unavailable. Carlito is available as a compatible replacement. Import the original font or switch to Compatible Mode to continue.',
+  'courier new': 'Original font unavailable. Liberation Mono is available as a compatible replacement. Import the original font or switch to Compatible Mode to continue.',
+  georgia: 'Original font unavailable. Caladea is available as a compatible replacement. Import the original font or switch to Compatible Mode to continue.',
+  latha: 'Original font unavailable. Noto Sans Tamil is available as a compatible replacement. Import the original font or switch to Compatible Mode to continue.',
+  vijaya: 'Original font unavailable. Noto Sans Tamil is available as a compatible replacement. Import the original font or switch to Compatible Mode to continue.',
 };
 
 // User-imported font binaries (key = normalized lowercase family, value = { name, variants: { style -> { bytes, fsType, restricted, format, fileName } } }).
@@ -621,7 +623,7 @@ export function resolveFontSpec(requestedFamily = '', bold = false, italic = fal
       exactMatch,
       substituted: !exactMatch,
       restricted: false,
-      reason: exactMatch ? 'Bundled offline Tamil font.' : `Original font "${cleanReq}" unavailable; using ${entry.family} for Tamil script.`,
+      reason: exactMatch ? 'Bundled offline Tamil font.' : `Original font unavailable. ${entry.family} is available as a compatible replacement. Import the original font or switch to Compatible Mode to continue.`,
       bytes: null,
     };
   }
@@ -716,7 +718,7 @@ export function resolveFontSpec(requestedFamily = '', bold = false, italic = fal
     exactMatch: false,
     substituted: true,
     restricted: false,
-    reason: SUBSTITUTION_NOTES[reqKey] || `Original font "${cleanReq}" is unavailable offline; substituted with metric-compatible ${fb.family}.`,
+    reason: SUBSTITUTION_NOTES[reqKey] || `Original font unavailable. ${fb.family} is available as a compatible replacement. Import the original font or switch to Compatible Mode to continue.`,
     bytes: null,
   };
 }
@@ -908,7 +910,7 @@ export async function analyzeOfficeFonts(file, zipInput = null) {
     restrictedCount: restricted.length + restrictedList.length,
     scripts,
     warning: missing.length
-      ? `${missing.length} original font(s) unavailable offline. Compatible metric-matched fonts will be embedded.`
+      ? `${missing.length} original font(s) unavailable. Compatible replacement fonts are ready to use if you convert in Compatible Mode.`
       : '',
   };
 }
