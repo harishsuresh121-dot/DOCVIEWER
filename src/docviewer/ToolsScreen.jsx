@@ -7,9 +7,8 @@ import { useI18n } from './i18n';
 const GROUPS = [
   ['CREATE', ['scan-pdf', 'image-pdf', 'create-pdf', 'create-txt']],
   ['CONVERT', ['image-ocr', 'batch-convert', 'pdf-word', 'word-pdf', 'pdf-image', 'ppt-pdf', 'pdf-ppt', 'excel-pdf', 'pdf-excel', 'pdf-txt', 'extract-images']],
-  ['EDIT AND ORGANIZE', ['annotate', 'fill-sign', 'merge', 'split', 'manage-pages', 'compress', 'add-watermark', 'add-page-numbers', 'crop-pdf', 'remove-blank-pages']],
+  ['EDIT AND ORGANIZE', ['annotate', 'fill-sign', 'merge', 'split', 'manage-pages', 'compress', 'add-watermark', 'add-page-numbers', 'crop-pdf', 'remove-blank-pages', 'recycle']],
   ['SECURITY', ['protect', 'unlock']],
-  ['FILE MANAGEMENT', ['file-manager', 'recycle']],
 ];
 
 const LABELS = {
@@ -40,14 +39,13 @@ const LABELS = {
   'remove-blank-pages': 'Remove Blank Pages',
   protect: 'Protect PDF',
   unlock: 'Unlock PDF',
-  'file-manager': 'File Manager',
   recycle: 'Recycle Bin',
 };
 
 const ALL_IDS = GROUPS.flatMap(([, ids]) => ids);
 const GROUP_OF = Object.fromEntries(GROUPS.flatMap(([group, ids]) => ids.map((id) => [id, group])));
 
-export default function ToolsScreen({ onTool, onFileManager }) {
+export default function ToolsScreen({ onTool }) {
   const { t } = useI18n();
   const labelOf = (id) => {
     const key = `tool.${id}`;
@@ -71,8 +69,7 @@ export default function ToolsScreen({ onTool, onFileManager }) {
     return `${LABELS[id]} ${GROUP_OF[id] || ''}`.toLowerCase().includes(normalized);
   };
   const activate = (id) => {
-    if (id === 'file-manager') onFileManager();
-    else onTool(id);
+    onTool(id);
   };
   const toggle = (id) => setFavorites((previous) => {
     const next = previous.includes(id) ? previous.filter((value) => value !== id) : [...previous, id];
@@ -156,7 +153,7 @@ export default function ToolsScreen({ onTool, onFileManager }) {
 
         {visibleGroups.map(([name, ids]) => (
           <section key={name}>
-            <h2 className="dv-section-title dv-tool-group-title">{name === 'CREATE' ? t('home.createConvert') : name === 'EDIT AND ORGANIZE' ? t('home.editManage') : name === 'FILE MANAGEMENT' ? t('settings.fileManager') : name}</h2>
+            <h2 className="dv-section-title dv-tool-group-title">{name === 'CREATE' ? t('home.createConvert') : name === 'EDIT AND ORGANIZE' ? t('home.editManage') : name}</h2>
             <div className="dv-tool-grid">
               {ids.map((id) => (
                 <React.Fragment key={id}>{tile(id)}</React.Fragment>

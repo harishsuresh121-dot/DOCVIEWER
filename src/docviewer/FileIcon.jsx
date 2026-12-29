@@ -17,9 +17,16 @@ import {
   FileDown,
   FileUp,
   Presentation,
-  FolderOpen,
   Sparkles,
   ScanText,
+  Table2,
+  FileSpreadsheet,
+  ImageDown,
+  Stamp,
+  Hash,
+  Crop,
+  FileX2,
+  ListChecks,
 } from 'lucide-react';
 
 const palettes = {
@@ -146,6 +153,12 @@ const toolArt = {
   'word-pdf': FileUp,
   'pdf-image': Images,
   'ppt-pdf': Presentation,
+  'pdf-ppt': Presentation,
+  'excel-pdf': FileSpreadsheet,
+  'pdf-excel': Table2,
+  'pdf-txt': FileText,
+  'extract-images': ImageDown,
+  'batch-convert': ListChecks,
   annotate: Highlighter,
   'fill-sign': PenLine,
   'edit-text': TextCursorInput,
@@ -153,8 +166,11 @@ const toolArt = {
   split: Scissors,
   'manage-pages': Settings2,
   compress: Minimize2,
+  'add-watermark': Stamp,
+  'add-page-numbers': Hash,
+  'crop-pdf': Crop,
+  'remove-blank-pages': FileX2,
   recycle: Trash2,
-  'file-manager': FolderOpen,
 };
 
 export const toolTone = {
@@ -167,6 +183,12 @@ export const toolTone = {
   'word-pdf': '#ff8a3c',
   'pdf-image': '#4cd2e6',
   'ppt-pdf': '#ffa04c',
+  'pdf-ppt': '#ff7a33',
+  'excel-pdf': '#31d36f',
+  'pdf-excel': '#22b8cf',
+  'pdf-txt': '#8ea5c6',
+  'extract-images': '#3bc9db',
+  'batch-convert': '#ff6500',
   annotate: '#a78bff',
   'fill-sign': '#ff9a4c',
   merge: '#ff8a3c',
@@ -174,10 +196,13 @@ export const toolTone = {
   'manage-pages': '#a78bff',
   'edit-text': '#6fd3ff',
   compress: '#35d67b',
+  'add-watermark': '#f59f00',
+  'add-page-numbers': '#748ffc',
+  'crop-pdf': '#20c997',
+  'remove-blank-pages': '#ff6b6b',
   recycle: '#a9bdd9',
   protect: '#f4b942',
   unlock: '#43cfa1',
-  'file-manager': '#f4b942',
 };
 
 export function ToolArt({ id, size = 24 }) {

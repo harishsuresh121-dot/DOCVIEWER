@@ -1092,13 +1092,7 @@ export default function App() {
       )}
 
       {tab === 'tools' && (
-        <ToolsScreen
-          onTool={runTool}
-          onFileManager={() => {
-            setCategory('all');
-            setTab('recent');
-          }}
-        />
+        <ToolsScreen onTool={runTool} />
       )}
 
       {tab === 'recent' && (
