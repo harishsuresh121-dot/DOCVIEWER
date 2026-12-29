@@ -1,0 +1,15 @@
+{
+  "appId": "com.docviewer.app",
+  "appName": "DOCVIEWER",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "backgroundColor": "#191a1c"
+  },
+  "ios": {
+    "backgroundColor": "#191a1c",
+    "contentInset": "never"
+  }
+}

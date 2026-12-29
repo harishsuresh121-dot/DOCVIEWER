@@ -1,0 +1,18 @@
+{
+  "name": "DOCVIEWER — Document reader",
+  "short_name": "DOCVIEWER",
+  "description": "Read, convert and manage documents on your phone. Your files stay on your device.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#191a1c",
+  "theme_color": "#191a1c",
+  "icons": [
+    {
+      "src": "/logos/docviewer-logo-default.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

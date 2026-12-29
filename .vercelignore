@@ -1,0 +1,22 @@
+# Local tooling and editor state
+node_modules/
+.opencode/
+.vscode/
+
+# Native projects and local build artifacts
+android/
+ios/
+dist/
+.vercel/
+test-results/
+DOCVIEWER-*.apk
+*.apk
+
+# Local environment and CLI credentials (never upload)
+.env
+.env.*
+!.env.example
+
+# Scratch files in the workspace root
+fb-out*.txt
+headers.txt

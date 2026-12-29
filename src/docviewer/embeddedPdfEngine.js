@@ -1,0 +1,375 @@
+// Centralized Embedded-Font Vector PDF Engine for DOCVIEWER (100% offline).
+// Uses jsPDF's built-in pure-JS TrueType embedder (addFileToVFS / addFont) so
+// EVERY generated PDF embeds genuine /FontFile2 TTF binary streams (> 0 bytes)
+// with /ToUnicode CMaps — ZERO unembedded StandardFonts (Helvetica / Times-Roman).
+//
+// Also enforces:
+// - OpenType OS/2 fsType restricted-embedding checks (Case F)
+// - User-imported licensed TTF font embedding (Case E)
+// - Exact Font Mode blocking with affected page numbers & reasons (Case D)
+// - Compatible Font Mode with metric-compatible OFL substitutes (Cases B & C)
+// - Maximum Layout Fidelity Mode with exact coordinate preservation
+// - Mixed Tamil / English / Currency (₹ € £ ° ± × ÷ %) vector script runs
+
+import {
+  CONVERSION_ENGINE_VERSION,
+  formatStyleLabel,
+  inspectFontBinary,
+  resolveFontSpec,
+} from './fontEngine.js';
+
+const TAMIL_RUN_RE = /([\u0B80-\u0BFF]+(?:\s+[\u0B80-\u0BFF]+)*)/g;
+const CURRENCY_MATH_RE = /[\u20B9\u20AC\u00A3\u00B0\u00B1\u00D7\u00F7]/;
+
+const fontBase64Cache = new Map();
+const fontBytesCache = new Map();
+
+function bytesToBase64(bytes) {
+  if (typeof Buffer !== 'undefined' && typeof btoa === 'undefined') {
+    return Buffer.from(bytes).toString('base64');
+  }
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+export async function loadFontBinary(fileName, fontLoader = null) {
+  if (fontBytesCache.has(fileName)) return fontBytesCache.get(fileName);
+  let raw;
+  if (typeof fontLoader === 'function') {
+    raw = await fontLoader(fileName);
+  } else {
+    const res = await fetch(`/fonts/${fileName}`);
+    if (!res.ok) throw new Error(`Offline font "${fileName}" could not be loaded (HTTP ${res.status}).`);
+    raw = await res.arrayBuffer();
+  }
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  const info = inspectFontBinary(bytes);
+  if (!info.valid) {
+    throw new Error(`Invalid font binary "${fileName}": ${info.reason}`);
+  }
+  fontBytesCache.set(fileName, bytes);
+  return bytes;
+}
+
+export function clearFontBinaryCache() {
+  fontBase64Cache.clear();
+  fontBytesCache.clear();
+}
+
+export function splitScriptRuns(text) {
+  const str = String(text || '');
+  if (!str) return [];
+  const runs = [];
+  let last = 0;
+  for (const match of str.matchAll(TAMIL_RUN_RE)) {
+    if (match.index > last) {
+      runs.push({ text: str.slice(last, match.index), tamil: false });
+    }
+    runs.push({ text: match[0], tamil: true });
+    last = match.index + match[0].length;
+  }
+  if (last < str.length) {
+    runs.push({ text: str.slice(last), tamil: false });
+  }
+  return runs;
+}
+
+export function parseColorRgb(hex, fallback = [0, 0, 0]) {
+  if (!hex) return fallback;
+  if (Array.isArray(hex)) return hex;
+  const clean = String(hex).replace(/^#/, '').trim();
+  if (!/^[0-9a-f]{6}$/i.test(clean)) return fallback;
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function uint8ToDataUrl(bytes, mime) {
+  return `data:${mime};base64,${bytesToBase64(bytes)}`;
+}
+
+/**
+ * Create a centralized embedded-font PDF builder backed by jsPDF.
+ * All coordinate APIs accept TOP-DOWN Y in PDF points (origin top-left), matching
+ * OOXML / HTML layout naturally.
+ */
+export async function createEmbeddedPdfDoc(options = {}) {
+  const {
+    widthPt = 595.28,
+    heightPt = 841.89,
+    fontMode = 'compatible',
+    fontLoader = null,
+    title = '',
+  } = options;
+
+  const { jsPDF } = await import('jspdf');
+  const orientation = widthPt > heightPt ? 'landscape' : 'portrait';
+  const doc = new jsPDF({
+    orientation,
+    unit: 'pt',
+    format: [widthPt, heightPt],
+    compress: true,
+  });
+
+  if (title) {
+    doc.setProperties({ title, creator: `DOCVIEWER ${CONVERSION_ENGINE_VERSION}` });
+  } else {
+    doc.setProperties({ creator: `DOCVIEWER ${CONVERSION_ENGINE_VERSION}` });
+  }
+
+  let currentPageNumber = 1;
+  let currentWidth = widthPt;
+  let currentHeight = heightPt;
+  const registeredVfs = new Set(); // `${pdfName}:${styleKey}`
+  const ledger = new Map(); // `${requestedFamily}|${styleKey}` -> tracking record
+
+  const trackResolution = (spec, embeddedBytes, pageNum) => {
+    const key = `${spec.requestedFamily}|${spec.styleKey}|${spec.resolvedFamily}`;
+    let entry = ledger.get(key);
+    if (!entry) {
+      entry = {
+        requestedFamily: spec.requestedFamily,
+        requestedStyle: formatStyleLabel(spec.styleKey),
+        requestedWeight: spec.requestedWeight,
+        resolvedFamily: spec.resolvedFamily,
+        pdfName: spec.pdfName,
+        fileName: spec.fileName,
+        source: spec.source,
+        exactMatch: spec.exactMatch,
+        substituted: spec.substituted,
+        restricted: spec.restricted,
+        embedded: embeddedBytes > 0,
+        embeddedBytes,
+        pages: new Set(),
+        reason: spec.reason,
+        warning: spec.substituted || spec.restricted ? spec.reason : '',
+      };
+      ledger.set(key, entry);
+    }
+    if (pageNum) entry.pages.add(pageNum);
+  };
+
+  const ensureFont = async (requestedFamily = '', bold = false, italic = false, opts = {}) => {
+    const { isTamil = false, needsCurrency = false, pageNum = currentPageNumber } = opts;
+    const spec = resolveFontSpec(requestedFamily, bold, italic, { isTamil, needsCurrency });
+
+    if (fontMode === 'exact' && !spec.exactMatch && !isTamil && !needsCurrency) {
+      const err = new Error(
+        `Exact Font Mode paused: required font "${spec.requestedFamily} ${formatStyleLabel(spec.styleKey)}" is unavailable${spec.restricted ? ' (embedding restricted)' : ''}. Affected page: ${pageNum}.`,
+      );
+      err.code = spec.restricted ? 'RESTRICTED_FONT' : 'MISSING_FONTS';
+      err.fontSpec = spec;
+      err.affectedPage = pageNum;
+      throw err;
+    }
+
+    const vfsKey = `${spec.pdfName}:${spec.styleKey}`;
+    let bytes;
+    if (spec.bytes) {
+      bytes = spec.bytes;
+    } else {
+      bytes = await loadFontBinary(spec.fileName, fontLoader);
+    }
+
+    // Re-verify embedding permission on raw binary before embedding.
+    const binInfo = inspectFontBinary(bytes);
+    if (!binInfo.valid) {
+      throw new Error(`Font "${spec.fileName}" failed validation: ${binInfo.reason}`);
+    }
+    if (binInfo.restricted) {
+      const fbSpec = resolveFontSpec('Liberation Sans', bold, italic);
+      const fbBytes = await loadFontBinary(fbSpec.fileName, fontLoader);
+      const fbKey = `${fbSpec.pdfName}:${fbSpec.styleKey}`;
+      if (!registeredVfs.has(fbKey)) {
+        const b64 = bytesToBase64(fbBytes);
+        doc.addFileToVFS(fbSpec.fileName, b64);
+        doc.addFont(fbSpec.fileName, fbSpec.pdfName, fbSpec.styleKey);
+        registeredVfs.add(fbKey);
+      }
+      trackResolution({ ...spec, resolvedFamily: fbSpec.resolvedFamily, pdfName: fbSpec.pdfName, fileName: fbSpec.fileName, restricted: true, exactMatch: false, substituted: true, reason: binInfo.reason }, fbBytes.length, pageNum);
+      return { pdfName: fbSpec.pdfName, styleKey: fbSpec.styleKey, resolvedFamily: fbSpec.resolvedFamily, spec: fbSpec };
+    }
+
+    if (!registeredVfs.has(vfsKey)) {
+      const cacheKey = `${spec.source}:${spec.fileName}:${bytes.length}`;
+      let b64 = fontBase64Cache.get(cacheKey);
+      if (!b64) {
+        b64 = bytesToBase64(bytes);
+        if (spec.source !== 'imported') fontBase64Cache.set(cacheKey, b64);
+      }
+      const vfsFile = `${spec.pdfName}-${spec.styleKey}.ttf`;
+      doc.addFileToVFS(vfsFile, b64);
+      doc.addFont(vfsFile, spec.pdfName, spec.styleKey);
+      registeredVfs.add(vfsKey);
+    }
+
+    trackResolution(spec, bytes.length, pageNum);
+    return { pdfName: spec.pdfName, styleKey: spec.styleKey, resolvedFamily: spec.resolvedFamily, spec };
+  };
+
+  const measureSingle = (text, loadedFont, sizePt) => {
+    doc.setFont(loadedFont.pdfName, loadedFont.styleKey);
+    doc.setFontSize(sizePt);
+    return doc.getTextWidth(String(text || ''));
+  };
+
+  const measureMixed = async (text, requestedFamily, bold, italic, sizePt) => {
+    let total = 0;
+    for (const run of splitScriptRuns(text)) {
+      const needsCurr = !run.tamil && CURRENCY_MATH_RE.test(run.text);
+      const lf = await ensureFont(requestedFamily, bold, italic, { isTamil: run.tamil, needsCurrency: needsCurr });
+      total += measureSingle(run.text, lf, sizePt);
+    }
+    return total;
+  };
+
+  const drawText = async (text, opts = {}) => {
+    const {
+      x = 0,
+      y = 0, // baseline Y from TOP in pt
+      size = 11,
+      fontFamily = 'Times New Roman',
+      bold = false,
+      italic = false,
+      color = [0, 0, 0],
+      underline = false,
+      strikethrough = false,
+    } = opts;
+    const str = String(text || '');
+    if (!str) return 0;
+
+    const rgb = parseColorRgb(color);
+    doc.setTextColor(rgb[0], rgb[1], rgb[2]);
+    let cursorX = x;
+
+    for (const run of splitScriptRuns(str)) {
+      const needsCurr = !run.tamil && CURRENCY_MATH_RE.test(run.text);
+      const lf = await ensureFont(fontFamily, bold, italic, { isTamil: run.tamil, needsCurrency: needsCurr });
+      doc.setFont(lf.pdfName, lf.styleKey);
+      doc.setFontSize(size);
+      doc.text(run.text, cursorX, y);
+      const rw = doc.getTextWidth(run.text);
+      if (underline && run.text.trim()) {
+        doc.setDrawColor(rgb[0], rgb[1], rgb[2]);
+        doc.setLineWidth(Math.max(0.5, size * 0.06));
+        doc.line(cursorX, y + 1.5, cursorX + rw, y + 1.5);
+      }
+      if (strikethrough && run.text.trim()) {
+        doc.setDrawColor(rgb[0], rgb[1], rgb[2]);
+        doc.setLineWidth(Math.max(0.5, size * 0.06));
+        doc.line(cursorX, y - size * 0.3, cursorX + rw, y - size * 0.3);
+      }
+      cursorX += rw;
+    }
+    return cursorX - x;
+  };
+
+  const drawRect = ({ x, y, width, height, fill = null, border = null, borderWidth = 0.75 }) => {
+    const style = fill && border ? 'FD' : fill ? 'F' : border ? 'S' : '';
+    if (!style) return;
+    if (fill) {
+      const f = parseColorRgb(fill);
+      doc.setFillColor(f[0], f[1], f[2]);
+    }
+    if (border) {
+      const b = parseColorRgb(border);
+      doc.setDrawColor(b[0], b[1], b[2]);
+      doc.setLineWidth(borderWidth);
+    }
+    doc.rect(x, y, width, height, style);
+  };
+
+  const drawLine = ({ x1, y1, x2, y2, color = [0, 0, 0], width = 0.75 }) => {
+    const c = parseColorRgb(color);
+    doc.setDrawColor(c[0], c[1], c[2]);
+    doc.setLineWidth(width);
+    doc.line(x1, y1, x2, y2);
+  };
+
+  const drawImage = (bytes, { x, y, width, height }) => {
+    if (!bytes || !bytes.length) return false;
+    let format = null;
+    let mime = null;
+    if (bytes[0] === 0x89 && bytes[1] === 0x50) { format = 'PNG'; mime = 'image/png'; }
+    else if (bytes[0] === 0xFF && bytes[1] === 0xD8) { format = 'JPEG'; mime = 'image/jpeg'; }
+    if (!format) return false;
+    doc.addImage(uint8ToDataUrl(bytes, mime), format, x, y, width, height);
+    return true;
+  };
+
+  const addPage = (w = widthPt, h = heightPt) => {
+    const orient = w > h ? 'landscape' : 'portrait';
+    doc.addPage([w, h], orient);
+    currentPageNumber += 1;
+    currentWidth = w;
+    currentHeight = h;
+  };
+
+  const buildReport = () => {
+    const records = [...ledger.values()].map((r) => ({
+      ...r,
+      pages: [...r.pages].sort((a, b) => a - b),
+    }));
+    const uniqueOriginals = [...new Set(records.map((r) => r.requestedFamily))];
+    const substituted = records.filter((r) => r.substituted);
+    const restricted = records.filter((r) => r.restricted);
+    return {
+      engineVersion: CONVERSION_ENGINE_VERSION,
+      fontMode,
+      fonts: uniqueOriginals,
+      totalFontsDetected: records.length,
+      exactMatches: records.filter((r) => r.exactMatch).length,
+      substitutedCount: substituted.length,
+      restrictedCount: restricted.length,
+      embeddedCount: records.filter((r) => r.embedded).length,
+      records,
+      available: records.filter((r) => r.exactMatch).map((r) => r.requestedFamily),
+      missing: [...new Set(substituted.map((r) => r.requestedFamily))],
+      substitutions: substituted.map((r) => ({
+        from: `${r.requestedFamily}${r.requestedStyle !== 'Regular' ? ` ${r.requestedStyle}` : ''}`,
+        to: `${r.resolvedFamily}${r.requestedStyle !== 'Regular' ? ` ${r.requestedStyle}` : ''}`,
+        pages: r.pages,
+        reason: r.reason,
+        embeddedBytes: r.embeddedBytes,
+        restricted: r.restricted,
+      })),
+      warning: substituted.length
+        ? `${substituted.length} font variant(s) substituted with embedded compatible TTF fonts.`
+        : '',
+    };
+  };
+
+  const save = () => {
+    const report = buildReport();
+    const arrayBuffer = doc.output('arraybuffer');
+    const blob = new Blob([arrayBuffer], { type: 'application/pdf' });
+    return {
+      blob,
+      bytes: new Uint8Array(arrayBuffer),
+      pages: doc.getNumberOfPages(),
+      fontReport: report,
+    };
+  };
+
+  return {
+    doc,
+    ensureFont,
+    measureSingle,
+    measureMixed,
+    drawText,
+    drawRect,
+    drawLine,
+    drawImage,
+    addPage,
+    buildReport,
+    save,
+    getPageNumber: () => currentPageNumber,
+    getPageSize: () => ({ width: currentWidth, height: currentHeight }),
+  };
+}

@@ -1,0 +1,613 @@
+import * as pdfjs from 'pdfjs-dist';
+import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { PDFDocument, degrees } from 'pdf-lib';
+import { pdfBlob, parseRanges } from './pdfOperations';
+import { normalizeFontName, isGenericFont } from './fontEngine';
+import {
+  classifyPdfPage,
+  extractTokens,
+  detectHeadersFooters,
+  analyzePdfPage,
+  buildStructuredDocxChildren,
+  buildPositionedLayoutDocxChildren,
+  validateGeneratedDocx,
+} from './pdfToDocx';
+pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
+export async function openPdf(file, password = '') {
+  const task = pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()), password, isEvalSupported: false, cMapUrl: '/pdfjs/cmaps/', cMapPacked: true, standardFontDataUrl: '/pdfjs/standard_fonts/', wasmUrl: '/pdfjs/wasm/' });
+  const doc = await task.promise;
+  if (typeof doc.destroy !== 'function') doc.destroy = () => task.destroy();
+  return doc;
+}
+export async function renderPage(doc, number, scale = 1.5) {
+  const page = await doc.getPage(number);
+  const base = page.getViewport({ scale: 1 });
+  const safeScale = Math.min(scale, Math.sqrt(10000000 / (base.width * base.height)));
+  const viewport = page.getViewport({ scale: safeScale });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.ceil(viewport.width); canvas.height = Math.ceil(viewport.height);
+  await page.render({ canvasContext: canvas.getContext('2d'), viewport, background: '#ffffff' }).promise;
+  page.cleanup();
+  return { canvas, width: base.width, height: base.height };
+}
+export const canvasBlob = (canvas, type = 'image/png', quality) => new Promise((resolve, reject) => canvas.toBlob(b => b ? resolve(b) : reject(new Error('Image export failed.')), type, quality));
+export async function pdfImages(file, progress = () => {}, format = 'png', options = {}) {
+  const fmt = format === 'jpg' ? 'jpg' : format === 'webp' ? 'webp' : 'png';
+  const mime = fmt === 'jpg' ? 'image/jpeg' : fmt === 'webp' ? 'image/webp' : 'image/png';
+  const dpi = Math.max(72, Math.min(600, Number(options.dpi) || 150));
+  const scale = dpi / 72;
+  const quality = fmt === 'jpg' ? 0.94 : fmt === 'webp' ? 0.92 : undefined;
+  const doc = await openPdf(file);
+  try {
+    let pageNumbers = Array.from({ length: doc.numPages }, (_, i) => i + 1);
+    if (options.ranges && String(options.ranges).trim()) {
+      pageNumbers = parseRanges(options.ranges, doc.numPages).flat().map((idx) => idx + 1);
+    }
+    const base = file.name.replace(/\.[^.]+$/, '');
+    const outputs = [];
+    for (let i = 0; i < pageNumbers.length; i++) {
+      const n = pageNumbers[i];
+      progress(i + 1, pageNumbers.length);
+      const { canvas } = await renderPage(doc, n, scale);
+      const padded = String(n).padStart(3, '0');
+      outputs.push({ name: `${base}_Page_${padded}.${fmt}`, blob: await canvasBlob(canvas, mime, quality) });
+      canvas.width = canvas.height = 0;
+    }
+    return outputs;
+  } finally { await doc.destroy(); }
+}
+function buildEditableParagraphs(items, styles, pageHeight, Paragraph, TextRun, FrameAnchorType, FrameWrap) {
+  const tokens = items
+    .filter((item) => typeof item.str === 'string' && item.str.length > 0 && Array.isArray(item.transform))
+    .map((item) => {
+      const size = Math.max(7, Math.min(60, Math.hypot(item.transform[0], item.transform[1]) || item.height || 11));
+      const rawFamily = styles?.[item.fontName]?.fontFamily || '';
+      const cleanFamily = normalizeFontName(rawFamily);
+      const fontHint = `${item.fontName || ''} ${rawFamily}`;
+      return {
+        text: item.str,
+        x: item.transform[4],
+        y: item.transform[5],
+        width: item.width || item.str.length * size * 0.48,
+        size,
+        font: cleanFamily && !isGenericFont(cleanFamily) ? cleanFamily : undefined,
+        bold: /bold|black|heavy|semibold/i.test(fontHint),
+        italic: /italic|oblique/i.test(fontHint),
+      };
+    })
+    .filter((t) => t.text.trim().length > 0);
+  if (!tokens.length) return [];
+
+  tokens.sort((a, b) => b.y - a.y || a.x - b.x);
+
+  const lines = [];
+  for (const tok of tokens) {
+    const last = lines[lines.length - 1];
+    if (last && Math.abs(last.y - tok.y) <= Math.max(2.5, tok.size * 0.45)) {
+      last.tokens.push(tok);
+    } else {
+      lines.push({ y: tok.y, size: tok.size, tokens: [tok] });
+    }
+  }
+
+  // Split each visual line into separate segments when there is a column/table gap.
+  const segments = [];
+  for (const line of lines) {
+    line.tokens.sort((a, b) => a.x - b.x);
+    let seg = null;
+    for (const tok of line.tokens) {
+      const gap = seg ? tok.x - seg.endX : 0;
+      if (!seg || gap > tok.size * 2.0) {
+        if (seg) segments.push(seg);
+        seg = {
+          x: tok.x,
+          y: line.y,
+          endX: tok.x + tok.width,
+          size: tok.size,
+          font: tok.font,
+          bold: tok.bold,
+          italic: tok.italic,
+          text: tok.text,
+        };
+      } else {
+        if (gap > tok.size * 0.22 && !seg.text.endsWith(' ') && !tok.text.startsWith(' ')) seg.text += ' ';
+        seg.text += tok.text;
+        seg.endX = Math.max(seg.endX, tok.x + tok.width);
+        seg.size = Math.max(seg.size, tok.size);
+        seg.bold = seg.bold && tok.bold;
+        seg.italic = seg.italic && tok.italic;
+      }
+    }
+    if (seg) segments.push(seg);
+  }
+
+  // Group vertically stacked segments with matching left edge and style into blocks.
+  const blocks = [];
+  for (const seg of segments) {
+    const prev = blocks.findLast((b) =>
+      Math.abs(b.x - seg.x) <= 6 &&
+      b.bottomY - seg.y > 0 &&
+      b.bottomY - seg.y <= seg.size * 1.65 &&
+      Math.abs(b.size - seg.size) <= 1 &&
+      b.bold === seg.bold &&
+      b.italic === seg.italic,
+    );
+    if (prev) {
+      prev.lines.push(seg.text.trim());
+      prev.bottomY = seg.y;
+      prev.maxX = Math.max(prev.maxX, seg.endX);
+    } else {
+      blocks.push({
+        x: seg.x,
+        topY: seg.y,
+        bottomY: seg.y,
+        maxX: seg.endX,
+        size: seg.size,
+        font: seg.font,
+        bold: seg.bold,
+        italic: seg.italic,
+        lines: [seg.text.trim()],
+      });
+    }
+  }
+
+  return blocks.filter((b) => b.lines.some(Boolean)).map((b) => {
+    const boxWidth = Math.max(24, b.maxX - b.x + b.size * 0.8);
+    const boxHeight = Math.max(b.size * 1.3, (b.topY - b.bottomY) + b.size * 1.4);
+    const topPx = Math.max(0, pageHeight - b.topY - b.size);
+    return new Paragraph({
+      spacing: { before: 0, after: 0, line: Math.round(b.size * 24) },
+      frame: {
+        type: 'absolute',
+        position: { x: Math.max(0, Math.round(b.x * 20)), y: Math.round(topPx * 20) },
+        width: Math.round(boxWidth * 20),
+        height: Math.round(boxHeight * 20),
+        anchor: { horizontal: FrameAnchorType.PAGE, vertical: FrameAnchorType.PAGE },
+        wrap: FrameWrap.NONE,
+        space: { horizontal: 0, vertical: 0 },
+      },
+      children: b.lines.flatMap((lineText, idx) => [
+        new TextRun({
+          text: lineText,
+          size: Math.round(b.size * 2),
+          font: b.font || undefined,
+          bold: b.bold,
+          italics: b.italic,
+          break: idx > 0 ? 1 : 0,
+        }),
+      ]),
+    });
+  });
+}
+
+/** Safely resolve a pdfjs object with a hard timeout so it can never hang. */
+function getPdfObjWithTimeout(store, objId, timeoutMs = 1200) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    try {
+      if (!store || typeof store.get !== 'function') return finish(null);
+      if (typeof store.has === 'function' && store.has(objId)) {
+        const direct = store.get(objId);
+        return finish(direct || null);
+      }
+      store.get(objId, (obj) => finish(obj || null));
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+/** Extract individual embedded image XObjects from a PDF page (handles ImageBitmap & raw buffers, never hangs). */
+export async function extractPageImages(page, maxImages = 12) {
+  const images = [];
+  try {
+    const ops = await page.getOperatorList();
+    const seen = new Set();
+    const OPS = pdfjs.OPS || {};
+    for (let i = 0; i < ops.fnArray.length && images.length < maxImages; i++) {
+      const fn = ops.fnArray[i];
+      if (fn !== OPS.paintImageXObject && fn !== OPS.paintInlineImageXObject) continue;
+      const arg = ops.argsArray[i]?.[0];
+      let imgObj = null;
+      if (fn === OPS.paintInlineImageXObject && arg && typeof arg === 'object') {
+        imgObj = arg;
+      } else if (typeof arg === 'string' && !seen.has(arg)) {
+        seen.add(arg);
+        imgObj = await getPdfObjWithTimeout(page.objs, arg, 1200);
+        if (!imgObj) imgObj = await getPdfObjWithTimeout(page.commonObjs, arg, 400);
+      } else {
+        continue;
+      }
+      if (!imgObj || !imgObj.width || !imgObj.height) continue;
+      // Skip tiny 1x1 tracking spacers
+      if (imgObj.width < 12 || imgObj.height < 12) continue;
+      const canvas = document.createElement('canvas');
+      canvas.width = imgObj.width;
+      canvas.height = imgObj.height;
+      const ctx = canvas.getContext('2d');
+      let drew = false;
+      if (imgObj.bitmap && typeof ctx.drawImage === 'function') {
+        try {
+          ctx.drawImage(imgObj.bitmap, 0, 0, imgObj.width, imgObj.height);
+          drew = true;
+        } catch {
+          drew = false;
+        }
+      }
+      if (!drew && imgObj.data) {
+        if (imgObj.kind === 1) {
+          const rgba = ctx.createImageData(imgObj.width, imgObj.height);
+          for (let p = 0; p < imgObj.width * imgObj.height; p++) {
+            const byte = imgObj.data[p >> 3];
+            const bit = (byte >> (7 - (p & 7))) & 1;
+            const v = bit ? 255 : 0;
+            rgba.data[p * 4] = rgba.data[p * 4 + 1] = rgba.data[p * 4 + 2] = v;
+            rgba.data[p * 4 + 3] = 255;
+          }
+          ctx.putImageData(rgba, 0, 0);
+          drew = true;
+        } else if (imgObj.data.length === imgObj.width * imgObj.height * 4) {
+          ctx.putImageData(new ImageData(new Uint8ClampedArray(imgObj.data), imgObj.width, imgObj.height), 0, 0);
+          drew = true;
+        } else if (imgObj.data.length === imgObj.width * imgObj.height * 3) {
+          const rgba = ctx.createImageData(imgObj.width, imgObj.height);
+          for (let p = 0, q = 0; p < imgObj.data.length; p += 3, q += 4) {
+            rgba.data[q] = imgObj.data[p];
+            rgba.data[q + 1] = imgObj.data[p + 1];
+            rgba.data[q + 2] = imgObj.data[p + 2];
+            rgba.data[q + 3] = 255;
+          }
+          ctx.putImageData(rgba, 0, 0);
+          drew = true;
+        }
+      }
+      if (!drew) {
+        canvas.width = canvas.height = 0;
+        continue;
+      }
+      const pngBytes = new Uint8Array(await (await canvasBlob(canvas, 'image/png')).arrayBuffer());
+      images.push({ bytes: pngBytes, width: imgObj.width, height: imgObj.height });
+      canvas.width = canvas.height = 0;
+    }
+  } catch {
+    /* Optional image extraction — never block editable text conversion. */
+  }
+  return images;
+}
+
+/** Extract sequential text fill colors from the PDF operator list. */
+export async function extractPageTextColors(page) {
+  const colors = [];
+  try {
+    const ops = await page.getOperatorList();
+    const OPS = pdfjs.OPS || {};
+    let currentHex = '000000';
+    const toHex = (r, g, b) => [r, g, b]
+      .map((v) => Math.max(0, Math.min(255, Math.round(v > 1 ? v : v * 255))).toString(16).padStart(2, '0'))
+      .join('')
+      .toUpperCase();
+    for (let i = 0; i < ops.fnArray.length; i++) {
+      const fn = ops.fnArray[i];
+      const args = ops.argsArray[i];
+      if (fn === OPS.setFillRGBColor && args) {
+        if (typeof args[0] === 'string' && /^#[0-9a-f]{6}$/i.test(args[0])) {
+          currentHex = args[0].slice(1).toUpperCase();
+        } else if (args.length >= 3) {
+          currentHex = toHex(args[0], args[1], args[2]);
+        }
+      } else if (fn === OPS.setFillGray && args?.length) {
+        currentHex = toHex(args[0], args[0], args[0]);
+      } else if (fn === OPS.setFillCMYKColor && args?.length >= 4) {
+        const [c, m, y, k] = args;
+        currentHex = toHex((1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k));
+      } else if (fn === OPS.showText || fn === OPS.showSpacedText) {
+        colors.push(currentHex);
+      }
+    }
+  } catch {
+    /* Color extraction is best-effort. */
+  }
+  return colors;
+}
+
+export async function pdfToWord(file, progress = () => {}, mode = 'editable') {
+  const docxLib = await import('docx');
+  const {
+    Document,
+    Packer,
+    Paragraph,
+    TextRun,
+    Header,
+    Footer,
+    AlignmentType,
+    SectionType,
+    FrameAnchorType,
+    FrameWrap,
+  } = docxLib;
+  const source = await openPdf(file);
+  try {
+    // Pass 1: Read PDF page structures, tokens, and detect document type + repeated headers/footers.
+    const rawPages = [];
+    let hasAnyDigitalText = false;
+    for (let n = 1; n <= source.numPages; n++) {
+      progress(n, source.numPages * 2);
+      const page = await source.getPage(n);
+      const viewport = page.getViewport({ scale: 1 });
+      const content = await page.getTextContent();
+      const rawItems = content.items || [];
+      const styles = content.styles || {};
+      const pageColors = await extractPageTextColors(page);
+      // Attach best-effort operator-list fill colors to non-empty text runs when missing.
+      let colorIdx = 0;
+      const items = rawItems.map((item) => {
+        if (!item?.str?.trim()) return item;
+        const hex = pageColors[colorIdx++];
+        if (!item.color && hex && hex !== '000000') {
+          return {
+            ...item,
+            color: [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16)],
+          };
+        }
+        return item;
+      });
+      const pageImages = await extractPageImages(page);
+      const pageType = classifyPdfPage(items, pageImages.length);
+      if (pageType !== 'scanned') hasAnyDigitalText = true;
+      rawPages.push({
+        number: n,
+        width: viewport.width,
+        height: viewport.height,
+        items,
+        styles,
+        tokens: extractTokens(items, styles),
+        pageImages,
+        pageType,
+      });
+      page.cleanup();
+    }
+
+    const hf = detectHeadersFooters(rawPages.map((p) => ({ tokens: p.tokens, height: p.height })));
+
+    // Pass 2: Reconstruct genuine editable Word sections.
+    const sections = [];
+    for (let idx = 0; idx < rawPages.length; idx++) {
+      const rp = rawPages[idx];
+      progress(rawPages.length + idx + 1, rawPages.length * 2);
+      const pageWidthTwips = Math.round(rp.width * 20);
+      const pageHeightTwips = Math.round(rp.height * 20);
+
+      const headerObj = hf.headerSample
+        ? { default: new Header({ children: [new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: hf.headerSample, size: 18, color: '6B7280' })] })] }) }
+        : undefined;
+      const footerObj = hf.footerSample
+        ? { default: new Footer({ children: [new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: hf.footerSample, size: 18, color: '6B7280' })] })] }) }
+        : undefined;
+
+      // Both 'editable' and 'layout' modes share the exact same structured
+      // document model so tables, images, fonts, colors and headings are NEVER lost.
+      // 'editable' flows naturally; 'layout' preserves exact PDF block coordinates.
+      const analysis = analyzePdfPage(rp.items, rp.styles, rp.width, rp.height, hf);
+      const contentWidthTwips = Math.max(2400, pageWidthTwips - analysis.margins.left - analysis.margins.right);
+      const children = mode === 'layout'
+        ? buildPositionedLayoutDocxChildren(analysis, docxLib, contentWidthTwips, rp.height, rp.pageImages)
+        : buildStructuredDocxChildren(analysis, docxLib, contentWidthTwips, rp.pageImages);
+
+      if (!children.length) {
+        // Explicit notice for scanned pages when no OCR model is bundled locally.
+        children.push(new Paragraph({
+          spacing: { before: 120, after: 120 },
+          children: [new TextRun({ text: `[Page ${rp.number} appears to be a scanned image with no selectable text layer.]`, italics: true, size: 22, color: '6B7280' })],
+        }));
+      }
+
+      sections.push({
+        properties: {
+          type: idx === 0 ? SectionType.CONTINUOUS : SectionType.NEXT_PAGE,
+          page: { size: { width: pageWidthTwips, height: pageHeightTwips }, margin: analysis.margins },
+        },
+        headers: headerObj,
+        footers: footerObj,
+        children,
+      });
+    }
+
+    const blob = await Packer.toBlob(new Document({ creator: 'DOCVIEWER', title: file.name, sections }));
+    const validation = await validateGeneratedDocx(blob, { expectText: hasAnyDigitalText });
+    if (!validation.valid) {
+      throw new Error(`Generated DOCX failed validation: ${validation.errors.join(' ')}`);
+    }
+    return blob;
+  } finally { await source.destroy(); }
+}
+export async function compressPdf(file, level = 'recommended', progress = () => {}) {
+  if (level === 'lossless') {
+    progress(1, 1);
+    const { processQpdf } = await import('./qpdf');
+    const blob = await processQpdf(file, 'compress');
+    return blob.size < file.size ? blob : file;
+  }
+  const source = await openPdf(file);
+  const out = await PDFDocument.create();
+  const profile = level === 'extreme'
+    ? { scale: 0.95, quality: 0.42 }
+    : level === 'high'
+      ? { scale: 1.75, quality: 0.82 }
+      : { scale: 1.25, quality: 0.65 };
+  try {
+    for (let n = 1; n <= source.numPages; n++) {
+      progress(n, source.numPages);
+      const { canvas, width, height } = await renderPage(source, n, profile.scale);
+      const image = await out.embedJpg(await (await canvasBlob(canvas, 'image/jpeg', profile.quality)).arrayBuffer());
+      out.addPage([width, height]).drawImage(image, { x: 0, y: 0, width, height });
+      canvas.width = canvas.height = 0;
+    }
+    const blob = pdfBlob(await out.save());
+    return blob.size < file.size ? blob : file;
+  } finally { await source.destroy(); }
+}
+export async function editPdf(file, edits, progress = () => {}) {
+  const source = await PDFDocument.load(await file.arrayBuffer());
+  const rendered = await openPdf(file);
+  try {
+    for (let n = 1; n <= rendered.numPages; n++) {
+      progress(n, rendered.numPages);
+      const marks = edits[n] || [];
+      if (!marks.length) continue;
+
+      const pdfPage = source.getPage(n - 1);
+      const pageView = await rendered.getPage(n);
+      const viewport = pageView.getViewport({ scale: 1 });
+      const scale = Math.min(3, Math.sqrt(12000000 / (viewport.width * viewport.height)));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.ceil(viewport.width * scale);
+      canvas.height = Math.ceil(viewport.height * scale);
+      const ctx = canvas.getContext('2d');
+      ctx.scale(scale, scale);
+      for (const mark of marks) {
+        ctx.save();
+        ctx.fillStyle = mark.color || '#111111';
+        ctx.strokeStyle = mark.color || '#111111';
+        ctx.lineWidth = mark.size || 2;
+        if (mark.kind === 'draw' && mark.points?.length) {
+          ctx.beginPath();
+          mark.points.forEach(([x, y], i) => i
+            ? ctx.lineTo(x * viewport.width, y * viewport.height)
+            : ctx.moveTo(x * viewport.width, y * viewport.height));
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.stroke();
+        }
+        if (mark.kind === 'highlight') {
+          ctx.globalAlpha = 0.32;
+          ctx.fillStyle = mark.color || '#ffd400';
+          ctx.fillRect(mark.x * viewport.width, mark.y * viewport.height, mark.w * viewport.width, mark.h * viewport.height);
+        }
+        if (mark.kind === 'replace') {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(mark.x * viewport.width, mark.y * viewport.height, mark.w * viewport.width, mark.h * viewport.height);
+        }
+        if (mark.kind === 'underline' || mark.kind === 'strike') {
+          const y = (mark.kind === 'underline' ? mark.y + mark.h : mark.y + mark.h / 2) * viewport.height;
+          ctx.strokeStyle = mark.color || '#111111';
+          ctx.lineWidth = Math.max(1.5, (mark.size || 14) / 6);
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(mark.x * viewport.width, y);
+          ctx.lineTo((mark.x + mark.w) * viewport.width, y);
+          ctx.stroke();
+        }
+        if (mark.kind === 'text' || mark.kind === 'replace') {
+          ctx.fillStyle = mark.color || '#111111';
+          ctx.font = `${mark.size || 14}px "Nirmala UI", "Noto Sans", sans-serif`;
+          ctx.textBaseline = 'top';
+          String(mark.text).split('\n').forEach((line, i) => {
+            ctx.fillText(line, mark.x * viewport.width, mark.y * viewport.height + i * (mark.size || 14) * 1.25);
+          });
+        }
+        ctx.restore();
+      }
+
+      const image = await source.embedPng(await (await canvasBlob(canvas, 'image/png')).arrayBuffer());
+      const crop = pdfPage.getCropBox();
+      const rotation = ((pdfPage.getRotation().angle % 360) + 360) % 360;
+      const rotated = rotation === 90 || rotation === 270;
+      const drawWidth = rotated ? crop.height : crop.width;
+      const drawHeight = rotated ? crop.width : crop.height;
+      const placement = rotation === 90
+        ? { x: crop.x, y: crop.y + crop.height }
+        : rotation === 180
+          ? { x: crop.x + crop.width, y: crop.y + crop.height }
+          : rotation === 270
+            ? { x: crop.x + crop.width, y: crop.y }
+            : { x: crop.x, y: crop.y };
+      pdfPage.drawImage(image, {
+        ...placement,
+        width: drawWidth,
+        height: drawHeight,
+        rotate: degrees(-rotation),
+      });
+      canvas.width = canvas.height = 0;
+      pageView.cleanup();
+    }
+    return pdfBlob(await source.save());
+  } finally { await rendered.destroy(); }
+}
+
+/** Extract all embedded images from a PDF as individual PNG files (never full-page screenshots). */
+export async function extractAllPdfImages(file, progress = () => {}) {
+  const doc = await openPdf(file);
+  const outputs = [];
+  const base = (file.name || 'Document').replace(/\.[^.]+$/, '');
+  try {
+    for (let n = 1; n <= doc.numPages; n++) {
+      progress(n, doc.numPages);
+      const page = await doc.getPage(n);
+      const imgs = await extractPageImages(page, 24);
+      imgs.forEach((img, idx) => {
+        const padded = String(outputs.length + 1).padStart(3, '0');
+        outputs.push({
+          name: `${base}_Image_${padded}_p${n}_${idx + 1}.png`,
+          blob: new Blob([img.bytes], { type: 'image/png' }),
+        });
+      });
+      page.cleanup();
+    }
+    if (!outputs.length) {
+      throw new Error('No embedded images were found in this PDF.');
+    }
+    return outputs;
+  } finally {
+    await doc.destroy();
+  }
+}
+
+/** Remove truly blank pages (no selectable text and >= 99.5% near-white pixels) losslessly. */
+export async function removeBlankPdfPages(file, progress = () => {}) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const doc = await openPdf(file);
+  const keepIndices = [];
+  try {
+    for (let n = 1; n <= doc.numPages; n++) {
+      progress(n, doc.numPages);
+      const page = await doc.getPage(n);
+      const content = await page.getTextContent();
+      const hasText = (content.items || []).some((it) => typeof it?.str === 'string' && it.str.trim().length > 0);
+      if (hasText) {
+        keepIndices.push(n - 1);
+        page.cleanup();
+        continue;
+      }
+      const { canvas } = await renderPage(doc, n, 0.2);
+      const ctx = canvas.getContext('2d');
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let nonWhite = 0;
+      const total = canvas.width * canvas.height;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i] < 245 || data[i + 1] < 245 || data[i + 2] < 245) nonWhite += 1;
+      }
+      canvas.width = canvas.height = 0;
+      page.cleanup();
+      if (nonWhite / Math.max(1, total) >= 0.005) keepIndices.push(n - 1);
+    }
+    if (!keepIndices.length) throw new Error('All pages appear blank — nothing removed.');
+    if (keepIndices.length === doc.numPages) throw new Error('No blank pages were detected in this PDF.');
+    const src = await PDFDocument.load(bytes);
+    const out = await PDFDocument.create();
+    const copied = await out.copyPages(src, keepIndices);
+    copied.forEach((p) => out.addPage(p));
+    return {
+      blob: pdfBlob(await out.save()),
+      removed: doc.numPages - keepIndices.length,
+      kept: keepIndices.length,
+    };
+  } finally {
+    await doc.destroy();
+  }
+}

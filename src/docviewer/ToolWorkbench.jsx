@@ -1,0 +1,267 @@
+import React, { useEffect, useRef, useState } from 'react';
+import JSZip from 'jszip';
+import { X, Plus, ArrowUp, ArrowDown, RotateCw, Trash2, Download, Check, FolderOpen, Camera, FilePlus2, Image as ImageIcon, Copy, AlertTriangle, Type } from 'lucide-react';
+import { ToolArt } from './FileIcon';
+import { useI18n } from './i18n';
+import { formatSize, saveBlob } from './store';
+import { imagesToPdf, mergePdfs } from './pdfTools';
+import { splitPdf, managePdf, baseName } from './pdfOperations';
+import { openPdf, pdfImages, pdfToWord, compressPdf, editPdf, renderPage, extractAllPdfImages, extractPageImages, extractPageTextColors, removeBlankPdfPages } from './pdfRender';
+import { addWatermarkToPdf, addPageNumbersToPdf, cropPdf } from './pdfEnhancements';
+import { pdfItemsToText, buildXlsxFromPdfPages } from './pdfToExcel';
+import { buildPptxFromPdfPages } from './pdfToPptx';
+import { convertExcelToVectorPdf } from './excelToPdf';
+import { officeToPdf } from './officeConvert';
+import { processQpdf } from './qpdf';
+import PdfEditor from './PdfEditor';
+import CameraScanner from './CameraScanner';
+import ConversionPreview from './ConversionPreview';
+import { getPref, getPrefs, savePrefs } from './prefs';
+import { analyzeOfficeFonts, analyzePdfFonts, importLocalFont } from './fontEngine';
+
+function Thumbnail({ file, rotation=0 }) {
+  const [url,setUrl]=useState('');
+  useEffect(()=>{let alive=true,objectUrl='',doc;
+    (async()=>{try{if(file.type.startsWith('image/')) objectUrl=URL.createObjectURL(file);else if(/\.pdf$/i.test(file.name)){doc=await openPdf(file);const {canvas}=await renderPage(doc,1,0.25);objectUrl=canvas.toDataURL();canvas.width=canvas.height=0;}if(alive)setUrl(objectUrl);}catch{}finally{doc?.destroy();}})();
+    return()=>{alive=false;if(objectUrl.startsWith('blob:'))URL.revokeObjectURL(objectUrl);};
+  },[file]);
+  return url?<img className="dv-work-thumb" style={{transform:`rotate(${rotation}deg)`}} src={url} alt=""/>:<span className="dv-work-thumb placeholder">{file.name.split('.').pop()?.toUpperCase()}</span>;
+}
+const editable = ['annotate','fill-sign','edit-text'];
+const TOOL_TITLE_FALLBACKS = {
+  'pdf-ppt': 'PDF to PowerPoint',
+  'excel-pdf': 'Excel to PDF',
+  'pdf-excel': 'PDF to Excel',
+  'pdf-txt': 'PDF to TXT',
+  'extract-images': 'Extract PDF Images',
+  'add-watermark': 'Add Watermark',
+  'add-page-numbers': 'Add Page Numbers',
+  'crop-pdf': 'Crop PDF',
+  'remove-blank-pages': 'Remove Blank Pages',
+};
+export default function ToolWorkbench({ tool, library, onSave, onClose, initial=[] }) {
+  const { t } = useI18n();
+  const toolTitle = TOOL_TITLE_FALLBACKS[tool] || t(`tool.${tool}`);
+  const [items,setItems]=useState(initial.map(file=>({file,rotation:0,id:crypto.randomUUID()})));
+  const [name,setName]=useState(''), [error,setError]=useState(''), [busy,setBusy]=useState(false), [progress,setProgress]=useState('');
+  const [results,setResults]=useState([]), [showLibrary,setShowLibrary]=useState(false);
+  const [cameraOpen,setCameraOpen]=useState(false);
+  const [ranges,setRanges]=useState(''), [splitMode,setSplitMode]=useState('ranges'), [every,setEvery]=useState(1), [combine,setCombine]=useState(false);
+  const [pages,setPages]=useState([]), [pageCount,setPageCount]=useState(0), [loadingPages,setLoadingPages]=useState(false);
+  const [compression,setCompression]=useState('recommended'), [password,setPassword]=useState(''), [repeat,setRepeat]=useState(''), [showPassword,setShowPassword]=useState(false);
+  const [pageSize,setPageSize]=useState('original'), [margin,setMargin]=useState('none'), [wordMode,setWordMode]=useState('editable'), [edits,setEdits]=useState({});
+  const [imageLayout,setImageLayout]=useState('fit'), [imageOrientation,setImageOrientation]=useState('auto'), [imageQuality,setImageQuality]=useState('original');
+  const [savings,setSavings]=useState(null), [downloadBusy,setDownloadBusy]=useState(false);
+  const [format,setFormat]=useState('png'), [dpi,setDpi]=useState(150), [imgRanges,setImgRanges]=useState('');
+  const [fontReport,setFontReport]=useState(null), [durationMs,setDurationMs]=useState(0);
+  const [missingFontDialog,setMissingFontDialog]=useState(null);
+  const [outputFontReport,setOutputFontReport]=useState(null);
+  const [wmText,setWmText]=useState('CONFIDENTIAL'), [wmOpacity,setWmOpacity]=useState(0.22), [wmAngle,setWmAngle]=useState(45);
+  const [pnPos,setPnPos]=useState('bottom-center'), [pnFmt,setPnFmt]=useState('n-of-total');
+  const [cropMargin,setCropMargin]=useState(24);
+  const [excelMode,setExcelMode]=useState('all');
+  const input=useRef(null), pageImageInput=useRef(null), fontInput=useRef(null), rangesEditedRef=useRef(false), first=items[0]?.file;
+  const images=tool==='image-pdf'||tool==='scan-pdf';
+  const multiple=images||['merge','compress','protect','unlock'].includes(tool);
+  const canUseLibrary=!['pdf-word','word-pdf','ppt-pdf','excel-pdf','unlock'].includes(tool);
+  const accept=images?'image/png,image/jpeg,image/webp,image/bmp':tool==='word-pdf'?'.docx,.doc':tool==='ppt-pdf'?'.pptx,.ppt':tool==='excel-pdf'?'.xlsx,.xls,.csv':'.pdf';
+  useEffect(()=>{rangesEditedRef.current=false;setPages([]);setPageCount(0);setEdits({});setRanges('');setImgRanges('');setError('');setFontReport(null);
+    if(!first)return;
+    let alive=true;
+    if(['word-pdf','ppt-pdf'].includes(tool)&&/\.(docx|pptx)$/i.test(first.name)){
+      analyzeOfficeFonts(first).then(report=>{if(alive)setFontReport(report);}).catch(()=>{});
+    } else if(['pdf-word','pdf-image','compress'].includes(tool)){
+      openPdf(first).then(async doc=>{try{const report=await analyzePdfFonts(doc);if(alive)setFontReport(report);}finally{await doc.destroy();}}).catch(()=>{});
+    }
+    if(!['split','manage-pages',...editable].includes(tool))return()=>{alive=false;};
+    setLoadingPages(true);
+    openPdf(first).then(async doc=>{const n=doc.numPages;await doc.destroy();if(alive){setPageCount(n);if(!rangesEditedRef.current)setRanges(`1-${n}`);setPages(Array.from({length:n},(_,index)=>({key:`src-${index}`,index,rotation:0})));}}).catch(e=>alive&&setError(e.message)).finally(()=>alive&&setLoadingPages(false));
+    return()=>{alive=false;};
+  },[first,tool]);
+  const addFiles=files=>{setResults([]);setError('');const selected=Array.from(files);if(selected.some(f=>f.size>80*1024*1024)){setError(t('work.fileLimit'));return;}const valid=selected.filter(f=>images?/\.(png|jpe?g|webp|bmp)$/i.test(f.name)||/^image\/(png|jpeg|webp|bmp)$/.test(f.type):tool==='word-pdf'?/\.docx?$/i.test(f.name):tool==='ppt-pdf'?/\.pptx?$/i.test(f.name):tool==='excel-pdf'?/\.(xlsx?|csv)$/i.test(f.name):/\.pdf$/i.test(f.name));if(valid.length!==selected.length){setError(t('work.wrongType'));return;}const entries=valid.map(file=>({file,rotation:0,id:crypto.randomUUID()}));setItems(prev=>multiple?[...prev,...entries]:entries.slice(0,1));};
+  const addCameraCapture=React.useCallback(file=>{setResults([]);setError('');setItems(prev=>[...prev,{file,rotation:0,id:crypto.randomUUID()}]);},[]);
+  const move=(index,delta)=>setItems(prev=>{const next=[...prev];[next[index],next[index+delta]]=[next[index+delta],next[index]];return next;});
+  const pageMove=(index,delta)=>setPages(prev=>{const next=[...prev];[next[index],next[index+delta]]=[next[index+delta],next[index]];return next;});
+  const addInsertPages=fileList=>{const selected=Array.from(fileList||[]);if(!selected.length)return;const valid=selected.filter(f=>/^image\//.test(f.type)||/\.(png|jpe?g|webp|bmp)$/i.test(f.name));if(valid.length!==selected.length)setError(t('work.pageImageError'));else setError('');if(valid.length)setPages(prev=>[...prev,...valid.map(file=>({key:crypto.randomUUID(),insert:'image',file,rotation:0}))]);};
+  const updateProgress=(n,total)=>setProgress(`${n} / ${total}`);
+  const download=async result=>{setDownloadBusy(true);setError('');try{await saveBlob(result.blob,result.name);}catch(e){if(!/cancel/i.test(e.message))setError(e.message);}finally{setDownloadBusy(false);}};
+  async function handleImportFont(fileList) {
+    const file = fileList?.[0];
+    if (!file) return;
+    try {
+      await importLocalFont(file);
+      if (first && /\.(docx|pptx)$/i.test(first.name)) {
+        setFontReport(await analyzeOfficeFonts(first));
+      } else if (first && /\.pdf$/i.test(first.name)) {
+        const doc = await openPdf(first);
+        try { setFontReport(await analyzePdfFonts(doc)); } finally { await doc.destroy(); }
+      }
+      setError('');
+    } catch (e) {
+      setError(e.message || 'Could not load font file.');
+    }
+  }
+  async function run(overrideFontMode = null) {
+    if(!items.length||busy)return;
+    setError('');setBusy(true);setProgress('');setSavings(null);setMissingFontDialog(null);setOutputFontReport(null);
+    const startedAt = performance.now();
+    const activeFontMode = overrideFontMode || getPref('fontMode') || 'compatible';
+    try {
+      const defaultName=tool==='merge'?t('filename.mergedDocument'):baseName(first.name);
+      const outputName=(name.trim()||defaultName).replace(/\.(pdf|docx)$/i,'');
+      if(/[<>:"/\\|?*\u0000-\u001f]/.test(outputName))throw Error(t('work.badName'));
+      // Enforce Exact Font Mode: pause conversion with an actionable missing-font dialog.
+      if(['word-pdf','ppt-pdf','excel-pdf','pdf-word'].includes(tool)&&activeFontMode==='exact'&&fontReport?.missing?.length>0){
+        setMissingFontDialog(fontReport);
+        setBusy(false);
+        return;
+      }
+      let outputs;
+      if(images) outputs=[{name:outputName+'.pdf',blob:await imagesToPdf(items,outputName,{pageSize,margin,layout:imageLayout,orientation:imageOrientation,quality:imageQuality,progress:updateProgress})}];
+      else if(tool==='merge') outputs=[{name:outputName+'.pdf',blob:await mergePdfs(items.map(i=>i.file))}];
+      else if(tool==='split') outputs=await splitPdf(first,{ranges,mode:splitMode,every,combine});
+      else if(tool==='manage-pages') outputs=[{name:outputName+'-pages.pdf',blob:await managePdf(first,pages)}];
+      else if(tool==='pdf-word') outputs=[{name:outputName+'.docx',blob:await pdfToWord(first,updateProgress,wordMode)}];
+      else if(tool==='pdf-image') outputs=await pdfImages(first,updateProgress,format,{dpi,ranges:imgRanges});
+      else if(tool==='extract-images') outputs=await extractAllPdfImages(first,updateProgress);
+      else if(tool==='remove-blank-pages') { const res=await removeBlankPdfPages(first,updateProgress); outputs=[{name:outputName+'-no-blanks.pdf',blob:res.blob}]; }
+      else if(tool==='pdf-ppt') {
+        const doc=await openPdf(first);
+        try {
+          const slidePages=[];
+          for(let n=1;n<=doc.numPages;n++){
+            updateProgress(n,doc.numPages);
+            const p=await doc.getPage(n);
+            const vp=p.getViewport({scale:1});
+            const c=await p.getTextContent();
+            const pageColors=await extractPageTextColors(p);
+            let ci=0;
+            const items=(c.items||[]).map((it)=>{
+              if(!it?.str?.trim())return it;
+              const hex=pageColors[ci++];
+              if(hex&&hex!=='000000'){
+                return {...it,color:[parseInt(hex.slice(0,2),16),parseInt(hex.slice(2,4),16),parseInt(hex.slice(4,6),16)]};
+              }
+              return it;
+            });
+            const imgs=await extractPageImages(p,12);
+            slidePages.push({width:vp.width,height:vp.height,items,styles:c.styles||{},images:imgs});
+            p.cleanup();
+          }
+          outputs=[{name:outputName+'.pptx',blob:await buildPptxFromPdfPages(slidePages)}];
+        } finally { await doc.destroy(); }
+      }
+      else if(tool==='excel-pdf') { const res=await convertExcelToVectorPdf(await first.arrayBuffer(),{progress:updateProgress,fontMode:activeFontMode}); res.blob.__fontReport=res.fontReport; outputs=[{name:outputName+'.pdf',blob:res.blob}]; }
+      else if(tool==='add-watermark') outputs=[{name:outputName+'-watermarked.pdf',blob:await addWatermarkToPdf(first,{text:wmText,opacity:Number(wmOpacity),rotation:Number(wmAngle)})}];
+      else if(tool==='add-page-numbers') outputs=[{name:outputName+'-numbered.pdf',blob:await addPageNumbersToPdf(first,{position:pnPos,format:pnFmt})}];
+      else if(tool==='crop-pdf') outputs=[{name:outputName+'-cropped.pdf',blob:await cropPdf(first,{top:cropMargin,right:cropMargin,bottom:cropMargin,left:cropMargin})}];
+      else if(tool==='pdf-txt') {
+        const doc=await openPdf(first);
+        try {
+          const chunks=[];
+          for(let n=1;n<=doc.numPages;n++){updateProgress(n,doc.numPages);const p=await doc.getPage(n);const c=await p.getTextContent();chunks.push(pdfItemsToText(c.items||[],c.styles||{}));p.cleanup();}
+          outputs=[{name:outputName+'.txt',blob:new Blob([chunks.join('\n\n')],{type:'text/plain;charset=utf-8'})}];
+        } finally { await doc.destroy(); }
+      }
+      else if(tool==='pdf-excel') {
+        const doc=await openPdf(first);
+        try {
+          const pageList=[];
+          for(let n=1;n<=doc.numPages;n++){updateProgress(n,doc.numPages);const p=await doc.getPage(n);const c=await p.getTextContent();pageList.push({name:`Page ${n}`,items:c.items||[],styles:c.styles||{}});p.cleanup();}
+          outputs=[{name:outputName+'.xlsx',blob:await buildXlsxFromPdfPages(pageList,{tablesOnly:excelMode==='tables'})}];
+        } finally { await doc.destroy(); }
+      }
+      else if(tool==='word-pdf'||tool==='ppt-pdf') outputs=[{name:outputName+'.pdf',blob:await officeToPdf(first,updateProgress,{fontMode:activeFontMode})}];
+      else if(editable.includes(tool)) {
+        if(!Object.values(edits).some(e=>e.length))throw Error(t('work.noEdits'));
+        outputs=[{name:outputName+'-edited.pdf',blob:await editPdf(first,edits,updateProgress)}];
+      } else if(['protect','unlock','compress'].includes(tool)) {
+        if(tool==='protect'&&(!password||password!==repeat))throw Error(t('work.passwordMismatch'));
+        outputs=[];let before=0,after=0;
+        for(let i=0;i<items.length;i++) { const file=items[i].file;updateProgress(i+1,items.length);
+          const blob=tool==='compress'?await compressPdf(file,compression,updateProgress):await processQpdf(file,tool,password);
+          outputs.push({name:`${items.length===1?outputName:baseName(file.name)}-${tool}.pdf`,blob});before+=file.size;after+=blob.size;
+        }
+        if(tool==='compress')setSavings({before,after});
+      } else throw Error(t('work.unavailable'));
+      const saved=[];
+      for(const output of outputs) {try{await onSave(output);saved.push(output);}catch(e){setResults(saved);throw Error(t('work.saveFailed')+' '+e.message);}}
+      setDurationMs(performance.now() - startedAt);
+      if (saved[0]?.blob?.__fontReport) setOutputFontReport(saved[0].blob.__fontReport);
+      setResults(saved);setPassword('');setRepeat('');
+    } catch(e) {
+      if (e?.code === 'MISSING_FONTS' || e?.code === 'RESTRICTED_FONT') {
+        setMissingFontDialog(e.fontReport || fontReport || { missing: [e.fontSpec?.requestedFamily || 'Required font'], substitutions: e.fontSpec ? [{ from: e.fontSpec.requestedFamily, to: e.fontSpec.resolvedFamily, pages: e.affectedPage ? [e.affectedPage] : [], reason: e.fontSpec.reason }] : [], warning: e.message });
+      } else {
+        setError(e.message||t('toast.convertFailed'));
+      }
+    } finally {setBusy(false);setProgress('');}
+  }
+  const button=(label,handler,disabled=false)=> <button type="button" onClick={handler} disabled={disabled}>{label}</button>;
+  return <div className="dv-workbench" role="dialog" aria-modal="true" aria-label={toolTitle}>
+    <header><div><small>DOCVIEWER</small><h1>{toolTitle}</h1></div><button aria-label={t('common.close')} disabled={busy} onClick={onClose}><X/></button></header>
+    <main onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); if (!busy && e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files); }}>
+      {!!items.length && <p className="dv-work-local">{t('work.local')}</p>}
+      {error&&<p className="dv-tool-error" role="alert">{error}</p>}
+      {cameraOpen?<CameraScanner onCapture={addCameraCapture} onClose={()=>setCameraOpen(false)}/>:results.length>0?<section className="dv-work-results"><h2><Check/> {t('work.saved')}</h2>
+        {savings&&savings.after<savings.before&&<p>{formatSize(savings.before)} → {formatSize(savings.after)} · {Math.round((1-savings.after/savings.before)*100)}% {t('work.smaller')}</p>}
+        {savings&&savings.after>=savings.before&&<p>{formatSize(savings.before)} → {formatSize(savings.before)} · This file is already optimized and cannot be compressed further with this mode. Original file kept unchanged.</p>}
+        {results.map((r,i)=><div key={i} className="dv-work-file"><div><strong>{r.name}</strong><small>{formatSize(r.blob.size)}</small></div><button disabled={downloadBusy} aria-label={`${t('viewer.download')} ${r.name}`} onClick={()=>download(r)}><Download/></button></div>)}
+        {results.length===1&&first&&<ConversionPreview originalFile={first} outputResult={results[0]} durationMs={durationMs} fontReport={outputFontReport||fontReport}/>}
+        {results.length>1&&<button className="dv-primary" disabled={downloadBusy} onClick={async()=>{setDownloadBusy(true);try{const zip=new JSZip();for(const r of results)zip.file(r.name,await r.blob.arrayBuffer());await saveBlob(await zip.generateAsync({type:'blob'}),'DOCVIEWER-results.zip');}catch(e){setError(e.message);}finally{setDownloadBusy(false);}}}>{t('work.downloadZip')}</button>}
+        <button className="dv-secondary" onClick={()=>setResults([])}>{t('work.again')}</button>
+      </section>:<>
+        {!items.length ? (
+          <div className="dv-work-hero">
+            <span className="dv-tool-tile large"><ToolArt id={tool} /></span>
+            <h2>{toolTitle}</h2>
+            <p>{t('work.local')}</p>
+            <div className="dv-work-row">
+              {tool==='scan-pdf'&&<button className="dv-primary" disabled={busy} onClick={()=>setCameraOpen(true)}><Camera size={19}/>{t('scan.openCamera')}</button>}
+              <button className="dv-secondary" disabled={busy} onClick={()=>input.current?.click()}><Plus size={20}/>{t('common.chooseFile')}</button>
+              {canUseLibrary&&<button className="dv-secondary" disabled={busy} onClick={()=>setShowLibrary(!showLibrary)}><FolderOpen size={18}/>{t('work.library')}</button>}
+            </div>
+          </div>
+        ) : (
+          <div className="dv-work-row">{tool==='scan-pdf'&&<button className="dv-primary" disabled={busy} onClick={()=>setCameraOpen(true)}><Camera size={18}/>{t('scan.openCamera')}</button>}<button className="dv-secondary" disabled={busy} onClick={()=>input.current?.click()}><Plus size={18}/>{t(multiple?'work.addFiles':'common.chooseFile')}</button>{canUseLibrary&&<button className="dv-secondary" disabled={busy} onClick={()=>setShowLibrary(!showLibrary)}><FolderOpen size={18}/>{t('work.library')}</button>}</div>
+        )}
+        <input ref={input} data-testid="tool-files" type="file" accept={accept} multiple={multiple} hidden onChange={e=>{addFiles(e.target.files);e.target.value='';}}/>
+        {showLibrary&&canUseLibrary&&<div className="dv-work-library">{library.filter(f=>images?f.type==='image':f.type==='pdf').map(f=><button key={f.id} onClick={()=>{addFiles([new File([f.blob],f.name,{type:f.blob.type})]);setShowLibrary(false);}}>{f.name}</button>)}{!library.length&&<p>{t('recent.emptyTitle')}</p>}</div>}
+        <fieldset disabled={busy} className="dv-work-fields">
+        {items.map((item,i)=><div className="dv-work-file" key={item.id}><Thumbnail file={item.file} rotation={item.rotation}/><div><strong>{item.file.name}</strong><small>{formatSize(item.file.size)}</small></div><div className="dv-work-file-actions">
+          {multiple&&<>{button(<ArrowUp size={16}/>,()=>move(i,-1),i===0)}{button(<ArrowDown size={16}/>,()=>move(i,1),i===items.length-1)}</>}
+          {images&&button(<RotateCw size={16}/>,()=>setItems(prev=>prev.map(x=>x.id===item.id?{...x,rotation:(x.rotation+90)%360}:x)))}
+          <button aria-label={`${t('work.remove')} ${item.file.name}`} onClick={()=>setItems(prev=>prev.filter(x=>x.id!==item.id))}><Trash2 size={16}/></button></div></div>)}
+        {!!items.length&&<>
+          {fontReport?.missing?.length>0&&<div className="dv-compare-warn" role="alert"><AlertTriangle size={16}/><div><strong>Font Compatibility Report · {fontReport.fonts?.length||fontReport.missing.length} detected, {fontReport.available?.length||0} exact, {fontReport.missing.length} substituted</strong><small>{(fontReport.substitutions||[]).slice(0,5).map(s=>`${s.from} → ${s.to}${s.pages?.length?` (p. ${s.pages.join(', ')})`:''}`).join(' · ')}{fontReport.missing.length>5?` +${fontReport.missing.length-5}`:''}</small><div><button type="button" className="dv-secondary" onClick={()=>fontInput.current?.click()}><Type size={15}/> Import missing fonts (.ttf / .otf)</button><input ref={fontInput} type="file" accept=".ttf,.otf,.woff,.woff2" hidden onChange={e=>{handleImportFont(e.target.files);e.target.value='';}}/></div></div></div>}
+          {missingFontDialog&&<div className="dv-modal-backdrop" role="dialog" aria-modal="true" aria-label="Exact font unavailable" style={{position:'fixed',inset:0,background:'rgba(0,0,0,0.68)',display:'flex',alignItems:'center',justifyContent:'center',zIndex:9999,padding:20}}><div style={{background:'var(--dv-surface, #1B1C21)',border:'1px solid var(--dv-border, #2B2D34)',borderRadius:16,padding:20,maxWidth:420,width:'100%',color:'var(--dv-text, #F8F9FB)'}}><h3 style={{margin:'0 0 8px',display:'flex',alignItems:'center',gap:8}}><AlertTriangle size={18} color="#FF6500"/> Exact font unavailable</h3><p style={{fontSize:13,opacity:0.85,margin:'0 0 12px'}}>Conversion was paused because Exact Font Mode requires the original fonts. No silent substitution was performed.</p><div style={{display:'flex',flexDirection:'column',gap:6,marginBottom:14,maxHeight:180,overflow:'auto'}}>{(missingFontDialog.substitutions||[]).map((s,idx)=><div key={idx} style={{fontSize:12,background:'rgba(255,101,0,0.1)',border:'1px solid rgba(255,101,0,0.25)',borderRadius:10,padding:'8px 10px'}}><strong>{s.from}</strong>{s.pages?.length?<span> · Pages: {s.pages.join(', ')}</span>:null}<div style={{opacity:0.8}}>{s.reason||`Original font unavailable. Compatible replacement: ${s.to}`}</div></div>)}</div><div style={{display:'flex',flexDirection:'column',gap:8}}><button type="button" className="dv-primary" onClick={()=>{setMissingFontDialog(null);fontInput.current?.click();}}>Import Original Font (.ttf / .otf)</button><button type="button" className="dv-secondary" onClick={()=>{savePrefs({...getPrefs(),fontMode:'compatible'});setMissingFontDialog(null);run('compatible');}}>Switch to Compatible Mode & Convert</button><button type="button" className="dv-secondary" onClick={()=>setMissingFontDialog(null)}>Cancel Conversion</button></div></div></div>}
+          {tool==='pdf-image'&&<div className="dv-work-options"><label className="dv-field">{t('work.format')}<select value={format} onChange={e=>setFormat(e.target.value)}><option value="png">PNG</option><option value="jpg">JPG</option><option value="webp">WEBP</option></select></label><label className="dv-field">DPI<select value={dpi} onChange={e=>setDpi(Number(e.target.value))}><option value={72}>72 DPI</option><option value={150}>150 DPI</option><option value={300}>300 DPI</option><option value={600}>600 DPI</option></select></label><label className="dv-field">{t('work.ranges')}<input value={imgRanges} onChange={e=>setImgRanges(e.target.value)} placeholder="All pages (or 1-3, 5)" dir="ltr"/></label></div>}
+          {tool==='add-watermark'&&<div className="dv-work-options"><label className="dv-field">Watermark text<input value={wmText} onChange={e=>setWmText(e.target.value)} maxLength={60}/></label><label className="dv-field">Opacity<select value={wmOpacity} onChange={e=>setWmOpacity(Number(e.target.value))}><option value={0.12}>Light (12%)</option><option value={0.22}>Medium (22%)</option><option value={0.4}>Strong (40%)</option></select></label><label className="dv-field">Angle<select value={wmAngle} onChange={e=>setWmAngle(Number(e.target.value))}><option value={0}>Horizontal</option><option value={45}>Diagonal (45°)</option><option value={-45}>Diagonal (-45°)</option></select></label></div>}
+          {tool==='add-page-numbers'&&<div className="dv-work-options"><label className="dv-field">Position<select value={pnPos} onChange={e=>setPnPos(e.target.value)}><option value="bottom-center">Bottom center</option><option value="bottom-right">Bottom right</option><option value="bottom-left">Bottom left</option><option value="top-center">Top center</option></select></label><label className="dv-field">Format<select value={pnFmt} onChange={e=>setPnFmt(e.target.value)}><option value="n-of-total">Page 1 of N</option><option value="n-slash">1 / N</option><option value="n">1</option></select></label></div>}
+          {tool==='crop-pdf'&&<label className="dv-field">Trim margin on all sides (pt)<input type="number" min="0" max="200" value={cropMargin} onChange={e=>setCropMargin(Math.max(0,Number(e.target.value)||0))}/></label>}
+          {tool==='pdf-excel'&&<label className="dv-field">Extract mode<select value={excelMode} onChange={e=>setExcelMode(e.target.value)}><option value="all">Complete page content</option><option value="tables">Tables only (multi-column rows)</option></select></label>}
+          {!['split','pdf-image'].includes(tool)&&<label className="dv-field">{t('work.outputName')}<input value={name} onChange={e=>setName(e.target.value)} placeholder={baseName(first.name)} maxLength={180}/></label>}
+          {images&&<div className="dv-work-options"><label className="dv-field">{t('work.pageSize')}<select value={pageSize} onChange={e=>setPageSize(e.target.value)}><option value="original">{t('work.originalSize')}</option><option value="a4">A4</option><option value="a3">A3</option><option value="letter">Letter</option><option value="legal">Legal</option></select></label><label className="dv-field">Layout<select value={imageLayout} onChange={e=>setImageLayout(e.target.value)}><option value="fit">Fit to page</option><option value="fill">Fill page</option><option value="original">Original size</option></select></label><label className="dv-field">Orientation<select value={imageOrientation} onChange={e=>setImageOrientation(e.target.value)}><option value="auto">Auto</option><option value="portrait">Portrait</option><option value="landscape">Landscape</option></select></label><label className="dv-field">Quality<select value={imageQuality} onChange={e=>setImageQuality(e.target.value)}><option value="original">Original</option><option value="high">High</option><option value="balanced">Balanced</option><option value="small">Small file size</option></select></label><label className="dv-field">{t('work.margin')}<select value={margin} onChange={e=>setMargin(e.target.value)}><option value="none">{t('work.none')}</option><option value="small">{t('work.small')}</option></select></label></div>}
+          {tool==='pdf-word'&&<><label className="dv-field">{t('work.wordMode')}<select value={wordMode} onChange={e=>setWordMode(e.target.value)}><option value="editable">Editable Word (Recommended)</option><option value="layout">Preserve Original Layout (Editable positioned text)</option></select></label><p className="dv-sheet-note">{wordMode==='editable'?'Reconstructs genuine editable paragraphs, headings, lists, mixed styles, tables, headers/footers and extracted images locally — no full-page screenshots.':'Places editable text blocks at exact PDF coordinates to prioritize visual similarity while keeping text selectable and editable.'}</p></>}
+          {['word-pdf','ppt-pdf'].includes(tool)&&<><p className="dv-sheet-note">{t('work.officeNote')}</p>{first&&/\.(doc|ppt)$/i.test(first.name)&&<p className="dv-sheet-note">{t('work.legacyNote')}</p>}</>}
+          {tool==='split'&&<><p>{t('work.pages')}: {pageCount||'…'}</p><label className="dv-field">{t('work.splitMode')}<select value={splitMode} onChange={e=>setSplitMode(e.target.value)}><option value="ranges">{t('work.customRanges')}</option><option value="each">{t('work.eachPage')}</option><option value="fixed">{t('work.fixedPages')}</option><option value="odd">Odd pages</option><option value="even">Even pages</option></select></label>
+            {splitMode==='ranges'&&<label className="dv-field">{t('work.ranges')}<input value={ranges} onChange={e=>{rangesEditedRef.current=true;setRanges(e.target.value);}} placeholder="1-3, 5, 7-9" dir="ltr"/><small>{t('work.rangesHint')}</small></label>}
+            {splitMode==='fixed'&&<label className="dv-field">{t('work.pagesPerFile')}<input type="number" min="1" max={pageCount} value={every} onChange={e=>setEvery(e.target.value)}/></label>}
+            <label className="dv-work-check"><input type="checkbox" checked={combine} onChange={e=>setCombine(e.target.checked)}/>{t('work.combineRanges')}</label></>}
+          {tool==='manage-pages'&&<><p className="dv-sheet-note">{t('work.manageNote')}</p><div className="dv-page-list">{pages.map((p,i)=><div className="dv-work-row" key={p.key}><span>{p.insert ? (p.insert==='blank'?t('work.blankPage'):`${t('work.imagePage')} · ${p.file?.name||''}`) : `${t('work.page')} ${p.index+1} · ${p.rotation||0}°`}</span><button type="button" aria-label={`Move page ${i+1} up`} disabled={i===0} onClick={()=>pageMove(i,-1)}><ArrowUp size={17}/></button><button type="button" aria-label={`Move page ${i+1} down`} disabled={i===pages.length-1} onClick={()=>pageMove(i,1)}><ArrowDown size={17}/></button>{!p.insert&&<button type="button" aria-label={`Rotate page ${i+1} 90 degrees`} onClick={()=>setPages(prev=>prev.map(x=>x.key===p.key?{...x,rotation:(x.rotation+90)%360}:x))}><RotateCw size={17}/></button>}<button type="button" aria-label={`Duplicate page ${i+1}`} onClick={()=>setPages(prev=>{const copy={...p,key:crypto.randomUUID()};const next=[...prev];next.splice(i+1,0,copy);return next;})}><Copy size={16}/></button><button type="button" aria-label={`Delete page ${i+1}`} disabled={pages.length===1} onClick={()=>setPages(prev=>prev.filter(x=>x.key!==p.key))}><Trash2 size={17}/></button></div>)}</div>
+            <div className="dv-work-row dv-page-inserts">
+              <button type="button" className="dv-secondary" disabled={busy} onClick={()=>setPages(prev=>[...prev,{key:crypto.randomUUID(),insert:'blank',rotation:0}])}><FilePlus2 size={17}/>{t('work.insertBlank')}</button>
+              <button type="button" className="dv-secondary" disabled={busy} onClick={()=>pageImageInput.current?.click()}><ImageIcon size={17}/>{t('work.insertImage')}</button>
+              <input ref={pageImageInput} className="dv-page-image-input" data-testid="manage-page-image" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/*" multiple hidden onChange={e=>{addInsertPages(e.target.files);e.target.value='';}} aria-label={t('work.insertImageAria')}/>
+            </div></>}
+          {tool==='compress'&&<><label className="dv-field">{t('work.compression')}<select value={compression} onChange={e=>setCompression(e.target.value)}><option value="lossless">{t('work.lossless')}</option><option value="high">High Quality</option><option value="recommended">{t('work.balanced')}</option><option value="extreme">{t('work.extreme')}</option></select></label><p className="dv-sheet-note">{compression==='lossless'?'Lossless keeps all text searchable and selectable.':'Note: This mode re-encodes pages as compressed images to reduce size on scanned/image-heavy PDFs. Choose Lossless to preserve searchable text.'}</p></>}
+          {['protect','unlock'].includes(tool)&&<><label className="dv-field">{t(tool==='unlock'?'work.currentPassword':'work.password')}<input type={showPassword?'text':'password'} autoComplete="new-password" value={password} onChange={e=>setPassword(e.target.value)}/></label>{tool==='protect'&&<label className="dv-field">{t('work.repeatPassword')}<input type={showPassword?'text':'password'} autoComplete="new-password" value={repeat} onChange={e=>setRepeat(e.target.value)}/></label>}<label className="dv-work-check"><input type="checkbox" checked={showPassword} onChange={e=>setShowPassword(e.target.checked)}/>{t('work.showPassword')}</label><p className="dv-sheet-note">{t(tool==='protect'?'work.protectNote':'work.unlockNote')}</p></>}
+          {editable.includes(tool)&&<PdfEditor file={first} mode={tool} edits={edits} onChange={setEdits}/>}
+        </>}
+        </fieldset>
+      </>}
+    </main>
+    {!cameraOpen&&!results.length&&!!items.length&&<footer><button className="dv-primary" disabled={busy||loadingPages||(tool==='merge'&&items.length<2)} onClick={()=>run()}>{busy?<><span className="dv-spinner"/>{t('work.processing')} {progress}</>:t('work.processSave')}</button></footer>}
+  </div>;
+}
+

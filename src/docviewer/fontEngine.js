@@ -1,0 +1,800 @@
+// Local, offline Font Preservation, Detection, Compatibility & Permission Engine for DOCVIEWER.
+// Inspects DOCX/PPTX/XLSX archives and PDFs to detect declared font families,
+// theme fonts, style inheritance, affected pages, embedded fonts, OpenType fsType
+// embedding permissions, complex scripts (Tamil, Hindi, Arabic, etc.), and local
+// availability — with ZERO external network calls.
+
+import JSZip from 'jszip';
+
+export const CONVERSION_ENGINE_VERSION = '2.0.0-embedded-ttf';
+
+export const KNOWN_FONTS = [
+  'Arial',
+  'Times New Roman',
+  'Calibri',
+  'Cambria',
+  'Aptos',
+  'Helvetica',
+  'Georgia',
+  'Verdana',
+  'Tahoma',
+  'Courier New',
+  'Garamond',
+  'Trebuchet MS',
+  'Segoe UI',
+  'Inter',
+  'Roboto',
+  'Poppins',
+  'Open Sans',
+  'Montserrat',
+  'Liberation Sans',
+  'Liberation Serif',
+  'Liberation Mono',
+  'Carlito',
+  'Caladea',
+  'Noto Sans',
+  'Noto Serif',
+  'Noto Sans Tamil',
+  'Noto Serif Tamil',
+  'Latha',
+  'Nirmala UI',
+];
+
+// Metric-compatible local fallback chains. Never substitutes with the app UI font (Manrope).
+const FALLBACK_CHAINS = {
+  arial: ['Arial', 'Liberation Sans', 'Noto Sans'],
+  helvetica: ['Helvetica', 'Liberation Sans', 'Noto Sans'],
+  'times new roman': ['Times New Roman', 'Liberation Serif', 'Caladea', 'Noto Sans'],
+  times: ['Times New Roman', 'Liberation Serif', 'Caladea', 'Noto Sans'],
+  calibri: ['Calibri', 'Carlito', 'Liberation Sans', 'Noto Sans'],
+  aptos: ['Aptos', 'Carlito', 'Noto Sans', 'Liberation Sans'],
+  cambria: ['Cambria', 'Caladea', 'Liberation Serif', 'Noto Sans'],
+  georgia: ['Georgia', 'Caladea', 'Liberation Serif', 'Noto Sans'],
+  garamond: ['Garamond', 'Caladea', 'Liberation Serif', 'Noto Sans'],
+  palatino: ['Palatino', 'Caladea', 'Liberation Serif', 'Noto Sans'],
+  verdana: ['Verdana', 'Liberation Sans', 'Noto Sans'],
+  tahoma: ['Tahoma', 'Liberation Sans', 'Noto Sans'],
+  'trebuchet ms': ['Trebuchet MS', 'Liberation Sans', 'Noto Sans'],
+  'segoe ui': ['Segoe UI', 'Carlito', 'Noto Sans', 'Liberation Sans'],
+  'courier new': ['Courier New', 'Liberation Mono'],
+  courier: ['Courier', 'Liberation Mono'],
+  consolas: ['Consolas', 'Liberation Mono'],
+  inter: ['Inter', 'Noto Sans', 'Liberation Sans'],
+  roboto: ['Roboto', 'Noto Sans', 'Liberation Sans'],
+  poppins: ['Poppins', 'Noto Sans', 'Liberation Sans'],
+  'open sans': ['Open Sans', 'Noto Sans', 'Liberation Sans'],
+  montserrat: ['Montserrat', 'Noto Sans', 'Liberation Sans'],
+  'noto sans': ['Noto Sans', 'Liberation Sans'],
+  'noto serif': ['Noto Serif', 'Caladea', 'Liberation Serif'],
+  'noto sans tamil': ['Noto Sans Tamil'],
+  'noto serif tamil': ['Noto Serif Tamil', 'Noto Sans Tamil'],
+  latha: ['Latha', 'Noto Sans Tamil'],
+  'nirmala ui': ['Nirmala UI', 'Noto Sans Tamil', 'Noto Sans'],
+  'liberation sans': ['Liberation Sans'],
+  'liberation serif': ['Liberation Serif'],
+  'liberation mono': ['Liberation Mono'],
+  carlito: ['Carlito'],
+  caladea: ['Caladea'],
+};
+
+const SCRIPT_PATTERNS = [
+  { id: 'tamil', label: 'Tamil', regex: /[\u0B80-\u0BFF]/, fallback: ['Noto Sans Tamil'] },
+  { id: 'devanagari', label: 'Hindi / Devanagari', regex: /[\u0900-\u097F]/, fallback: ['Noto Sans Devanagari', 'Nirmala UI'] },
+  { id: 'malayalam', label: 'Malayalam', regex: /[\u0D00-\u0D7F]/, fallback: ['Noto Sans Malayalam', 'Nirmala UI'] },
+  { id: 'telugu', label: 'Telugu', regex: /[\u0C00-\u0C7F]/, fallback: ['Noto Sans Telugu', 'Nirmala UI'] },
+  { id: 'kannada', label: 'Kannada', regex: /[\u0C80-\u0CFF]/, fallback: ['Noto Sans Kannada', 'Nirmala UI'] },
+  { id: 'bengali', label: 'Bengali', regex: /[\u0980-\u09FF]/, fallback: ['Noto Sans Bengali', 'Nirmala UI'] },
+  { id: 'arabic', label: 'Arabic', regex: /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/, fallback: ['Noto Sans Arabic', 'Tahoma', 'Arial'] },
+];
+
+// Bundled offline static TTF catalog (all SIL OFL / Apache 2.0).
+export const BUNDLED_FONT_FILES = {
+  'liberation sans': {
+    family: 'Liberation Sans',
+    pdfName: 'LiberationSans',
+    license: 'SIL OFL',
+    equivalentFor: 'Arial / Helvetica',
+    files: {
+      normal: 'LiberationSans-Regular.ttf',
+      bold: 'LiberationSans-Bold.ttf',
+      italic: 'LiberationSans-Italic.ttf',
+      bolditalic: 'LiberationSans-BoldItalic.ttf',
+    },
+  },
+  'liberation serif': {
+    family: 'Liberation Serif',
+    pdfName: 'LiberationSerif',
+    license: 'SIL OFL',
+    equivalentFor: 'Times New Roman',
+    files: {
+      normal: 'LiberationSerif-Regular.ttf',
+      bold: 'LiberationSerif-Bold.ttf',
+      italic: 'LiberationSerif-Italic.ttf',
+      bolditalic: 'LiberationSerif-BoldItalic.ttf',
+    },
+  },
+  'liberation mono': {
+    family: 'Liberation Mono',
+    pdfName: 'LiberationMono',
+    license: 'SIL OFL',
+    equivalentFor: 'Courier New',
+    files: {
+      normal: 'LiberationMono-Regular.ttf',
+      bold: 'LiberationMono-Bold.ttf',
+      italic: 'LiberationMono-Italic.ttf',
+      bolditalic: 'LiberationMono-BoldItalic.ttf',
+    },
+  },
+  carlito: {
+    family: 'Carlito',
+    pdfName: 'Carlito',
+    license: 'SIL OFL',
+    equivalentFor: 'Calibri / Aptos',
+    files: {
+      normal: 'Carlito-Regular.ttf',
+      bold: 'Carlito-Bold.ttf',
+      italic: 'Carlito-Italic.ttf',
+      bolditalic: 'Carlito-BoldItalic.ttf',
+    },
+  },
+  caladea: {
+    family: 'Caladea',
+    pdfName: 'Caladea',
+    license: 'Apache 2.0 / OFL',
+    equivalentFor: 'Cambria / Georgia',
+    files: {
+      normal: 'Caladea-Regular.ttf',
+      bold: 'Caladea-Bold.ttf',
+      italic: 'Caladea-Italic.ttf',
+      bolditalic: 'Caladea-BoldItalic.ttf',
+    },
+  },
+  'noto sans': {
+    family: 'Noto Sans',
+    pdfName: 'NotoSans',
+    license: 'SIL OFL',
+    equivalentFor: 'General Unicode & Currency (₹ € £ ± × ÷)',
+    files: {
+      normal: 'NotoSans-Regular.ttf',
+      bold: 'NotoSans-Bold.ttf',
+      italic: 'NotoSans-Italic.ttf',
+      bolditalic: 'NotoSans-BoldItalic.ttf',
+    },
+  },
+  'noto sans tamil': {
+    family: 'Noto Sans Tamil',
+    pdfName: 'NotoSansTamil',
+    license: 'SIL OFL',
+    equivalentFor: 'Tamil Unicode',
+    files: {
+      normal: 'NotoSansTamil-Regular.ttf',
+      bold: 'NotoSansTamil-Bold.ttf',
+      italic: 'NotoSansTamil-Regular.ttf',
+      bolditalic: 'NotoSansTamil-Bold.ttf',
+    },
+  },
+  'noto serif tamil': {
+    family: 'Noto Serif Tamil',
+    pdfName: 'NotoSerifTamil',
+    license: 'SIL OFL',
+    equivalentFor: 'Tamil Serif Unicode',
+    files: {
+      normal: 'NotoSerifTamil-Regular.ttf',
+      bold: 'NotoSerifTamil-Bold.ttf',
+      italic: 'NotoSerifTamil-Regular.ttf',
+      bolditalic: 'NotoSerifTamil-Bold.ttf',
+    },
+  },
+};
+
+export const BUNDLED_FONT_CATALOG = [
+  { family: 'Liberation Serif', license: 'SIL OFL', equivalentFor: 'Times New Roman', variants: 'Regular, Bold, Italic, Bold Italic', files: ['LiberationSerif-Regular.ttf', 'LiberationSerif-Bold.ttf', 'LiberationSerif-Italic.ttf', 'LiberationSerif-BoldItalic.ttf'] },
+  { family: 'Carlito', license: 'SIL OFL', equivalentFor: 'Calibri / Aptos', variants: 'Regular, Bold, Italic, Bold Italic', files: ['Carlito-Regular.ttf', 'Carlito-Bold.ttf', 'Carlito-Italic.ttf', 'Carlito-BoldItalic.ttf'] },
+  { family: 'Caladea', license: 'Apache 2.0 / OFL', equivalentFor: 'Cambria / Georgia', variants: 'Regular, Bold, Italic, Bold Italic', files: ['Caladea-Regular.ttf', 'Caladea-Bold.ttf', 'Caladea-Italic.ttf', 'Caladea-BoldItalic.ttf'] },
+  { family: 'Liberation Sans', license: 'SIL OFL', equivalentFor: 'Arial / Helvetica', variants: 'Regular, Bold, Italic, Bold Italic', files: ['LiberationSans-Regular.ttf', 'LiberationSans-Bold.ttf', 'LiberationSans-Italic.ttf', 'LiberationSans-BoldItalic.ttf'] },
+  { family: 'Liberation Mono', license: 'SIL OFL', equivalentFor: 'Courier New', variants: 'Regular, Bold, Italic, Bold Italic', files: ['LiberationMono-Regular.ttf', 'LiberationMono-Bold.ttf', 'LiberationMono-Italic.ttf', 'LiberationMono-BoldItalic.ttf'] },
+  { family: 'Noto Sans', license: 'SIL OFL', equivalentFor: 'Unicode Latin & Currency (₹)', variants: 'Regular, Bold, Italic, Bold Italic', files: ['NotoSans-Regular.ttf', 'NotoSans-Bold.ttf', 'NotoSans-Italic.ttf', 'NotoSans-BoldItalic.ttf'] },
+  { family: 'Noto Sans Tamil', license: 'SIL OFL', equivalentFor: 'Tamil Unicode', variants: 'Regular, Bold', files: ['NotoSansTamil-Regular.ttf', 'NotoSansTamil-Bold.ttf'] },
+  { family: 'Noto Serif Tamil', license: 'SIL OFL', equivalentFor: 'Tamil Serif Unicode', variants: 'Regular, Bold', files: ['NotoSerifTamil-Regular.ttf', 'NotoSerifTamil-Bold.ttf'] },
+  { family: 'Manrope', license: 'SIL OFL', equivalentFor: 'App UI only (never used for documents)', variants: 'Variable', files: ['manrope-latin.woff2', 'manrope-latin-ext.woff2'] },
+];
+
+const BUNDLED_OFFLINE_FONTS = new Set([...Object.keys(BUNDLED_FONT_FILES), 'manrope']);
+
+const SUBSTITUTION_NOTES = {
+  arial: 'Proprietary font unavailable offline; embedded metric-compatible Liberation Sans.',
+  helvetica: 'Embedded metric-compatible Liberation Sans.',
+  'times new roman': 'Proprietary font unavailable offline; embedded metric-compatible Liberation Serif.',
+  times: 'Embedded metric-compatible Liberation Serif.',
+  calibri: 'Proprietary font unavailable offline; embedded metric-compatible Carlito.',
+  cambria: 'Proprietary font unavailable offline; embedded metric-compatible Caladea.',
+  aptos: 'Proprietary font unavailable offline; embedded metric-compatible Carlito.',
+  'courier new': 'Proprietary font unavailable offline; embedded metric-compatible Liberation Mono.',
+  georgia: 'Proprietary font unavailable offline; embedded Caladea.',
+};
+
+// User-imported font binaries (key = normalized lowercase family, value = { name, variants: { style -> { bytes, fsType, restricted, format, fileName } } }).
+const userFonts = new Map();
+
+export function normalizeFontName(raw = '') {
+  return String(raw)
+    .replace(/^[A-Z]{6}\+/, '') // Strip PDF subset prefix like ABCDEF+Calibri
+    .replace(/[-_,\s]*(Bold\s*Italic|BoldItalic|BoldOblique|Bold|Italic|Oblique|Regular|Medium|Light|SemiBold|Black|Heavy|MT|PSMT|PS)$/i, '')
+    .replace(/["']/g, '')
+    .trim();
+}
+
+export function normalizeFontStyle(bold = false, italic = false) {
+  if (bold && italic) return 'bolditalic';
+  if (bold) return 'bold';
+  if (italic) return 'italic';
+  return 'normal';
+}
+
+export function formatStyleLabel(style = 'normal') {
+  if (style === 'bolditalic') return 'Bold Italic';
+  if (style === 'bold') return 'Bold';
+  if (style === 'italic') return 'Italic';
+  return 'Regular';
+}
+
+export function isGenericFont(name = '') {
+  return /^(serif|sans-serif|monospace|cursive|fantasy|system-ui|ui-sans-serif|ui-serif|ui-monospace|inherit|initial)$/i.test(name.trim());
+}
+
+export function detectScripts(text = '') {
+  const sample = String(text || '');
+  const detected = [];
+  for (const script of SCRIPT_PATTERNS) {
+    if (script.regex.test(sample)) detected.push({ id: script.id, label: script.label, fallback: script.fallback });
+  }
+  return detected;
+}
+
+export function hasComplexScript(text = '') {
+  const sample = String(text || '');
+  return SCRIPT_PATTERNS.some((s) => s.regex.test(sample));
+}
+
+export function hasNonLatin1(text = '') {
+  return /[^\u0000-\u00FF]/.test(String(text || ''));
+}
+
+/**
+ * Inspect raw TrueType/OpenType binary header & OS/2 fsType embedding permissions.
+ * Returns { valid, format, fsType, restricted, reason }.
+ */
+export function inspectFontBinary(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input || []);
+  if (bytes.length < 12) {
+    return { valid: false, format: 'unknown', fsType: null, restricted: false, reason: 'File is too small to be a valid font.' };
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const sig = view.getUint32(0, false);
+  let format = 'unknown';
+  if (sig === 0x00010000 || sig === 0x74727565) format = 'ttf';
+  else if (sig === 0x4F54544F) format = 'otf'; // 'OTTO'
+  else if (sig === 0x74746366) format = 'ttc'; // 'ttcf'
+  else if (sig === 0x774F4646) format = 'woff';
+  else if (sig === 0x774F4632) format = 'woff2';
+  else {
+    return { valid: false, format: 'unknown', fsType: null, restricted: false, reason: 'Unrecognized font file signature.' };
+  }
+
+  let fsType = null;
+  if (format === 'ttf' || format === 'otf') {
+    const numTables = view.getUint16(4, false);
+    for (let i = 0; i < numTables; i++) {
+      const off = 12 + i * 16;
+      if (off + 16 > bytes.length) break;
+      const tag = String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+      if (tag === 'OS/2') {
+        const tableOffset = view.getUint32(off + 8, false);
+        const tableLength = view.getUint32(off + 12, false);
+        if (tableOffset + 10 <= bytes.length && tableLength >= 10) {
+          fsType = view.getUint16(tableOffset + 8, false);
+        }
+        break;
+      }
+    }
+  }
+  // OpenType spec: bit 1 (0x0002) = Restricted License embedding (must NOT embed).
+  const restricted = fsType !== null && (fsType & 0x0002) !== 0 && (fsType & 0x000C) === 0;
+  return {
+    valid: true,
+    format,
+    fsType,
+    restricted,
+    reason: restricted
+      ? `Restricted License embedding (OS/2 fsType=${fsType}). Unauthorized embedding is blocked.`
+      : 'Embedding permitted.',
+  };
+}
+
+export function getRecommendedFallback(fontName = '') {
+  const clean = normalizeFontName(fontName);
+  const key = clean.toLowerCase();
+  if (FALLBACK_CHAINS[key]) return FALLBACK_CHAINS[key];
+  if (/mono|consolas|courier|code/i.test(key)) return ['Liberation Mono'];
+  if (/tamil.*serif|serif.*tamil/i.test(key)) return ['Noto Serif Tamil', 'Noto Sans Tamil'];
+  if (/tamil|latha/i.test(key)) return ['Noto Sans Tamil'];
+  if (/cambria|georgia|garamond|palatino/i.test(key)) return ['Caladea', 'Liberation Serif'];
+  if (/times|serif/i.test(key)) return ['Liberation Serif', 'Caladea'];
+  if (/calibri|aptos|segoe/i.test(key)) return ['Carlito', 'Noto Sans'];
+  return ['Liberation Sans', 'Noto Sans'];
+}
+
+export function formatFontStack(fontName = '', scripts = []) {
+  const primary = getRecommendedFallback(fontName);
+  const extra = scripts.flatMap((s) => s.fallback || []);
+  const combined = [...primary, ...extra];
+  const unique = [...new Set(combined.map((f) => f.trim()).filter(Boolean))];
+  return unique.map((f) => (isGenericFont(f) || !/\s/.test(f) ? f : `"${f}"`)).join(', ');
+}
+
+/** Check if a font family is bundled offline or user-imported (exact binary embeddable). */
+export function isFontAvailableLocally(fontName) {
+  const clean = normalizeFontName(fontName);
+  if (!clean || isGenericFont(clean)) return true;
+  const key = clean.toLowerCase();
+  if (userFonts.has(key)) {
+    const rec = userFonts.get(key);
+    if (rec.restricted) return false;
+    return true;
+  }
+  if (BUNDLED_OFFLINE_FONTS.has(key)) return true;
+  return false;
+}
+
+/** Check whether a font is available in the user's imported fonts registry. */
+export function getUserFontRecord(fontName = '', style = 'normal') {
+  const key = normalizeFontName(fontName).toLowerCase();
+  const entry = userFonts.get(key);
+  if (!entry) return null;
+  const variant = entry.variants[style] || entry.variants.normal || Object.values(entry.variants)[0];
+  if (!variant) return null;
+  return {
+    family: entry.name,
+    pdfName: entry.name.replace(/[^A-Za-z0-9]/g, '') || 'UserFont',
+    style,
+    bytes: variant.bytes,
+    fsType: variant.fsType,
+    restricted: variant.restricted,
+    format: variant.format,
+    fileName: variant.fileName,
+    source: 'imported',
+  };
+}
+
+/** Register an in-memory font binary directly (used by UI import & automated tests). */
+export function registerImportedFontBytes(familyName, inputBytes, options = {}) {
+  const { style = 'normal', fileName = `${familyName}.ttf` } = options;
+  const bytes = inputBytes instanceof Uint8Array ? inputBytes : new Uint8Array(inputBytes);
+  const info = inspectFontBinary(bytes);
+  if (!info.valid) throw new Error(info.reason);
+  const clean = normalizeFontName(familyName) || familyName.trim();
+  const key = clean.toLowerCase();
+  const existing = userFonts.get(key) || { name: clean, variants: {}, restricted: false };
+  existing.variants[style] = { bytes, fsType: info.fsType, restricted: info.restricted, format: info.format, fileName };
+  if (info.restricted) existing.restricted = true;
+  userFonts.set(key, existing);
+  return { family: clean, style, ...info, size: bytes.length };
+}
+
+export function clearImportedFonts() {
+  userFonts.clear();
+}
+
+/** Import a local font file (.ttf, .otf) into BOTH the embedder binary registry and browser FontFaceSet. */
+export async function importLocalFont(file, familyOverride = '') {
+  if (!file) throw new Error('No font file selected.');
+  const ext = (file.name || '').split('.').pop()?.toLowerCase();
+  if (!['ttf', 'otf', 'woff', 'woff2'].includes(ext)) {
+    throw new Error('Unsupported font format. Use TTF, OTF, WOFF or WOFF2.');
+  }
+  const rawName = (familyOverride || file.name.replace(/\.[^.]+$/, '')).replace(/["']/g, '').trim();
+  const style = /bold.*italic|bolditalic/i.test(rawName)
+    ? 'bolditalic'
+    : /bold/i.test(rawName)
+      ? 'bold'
+      : /italic|oblique/i.test(rawName)
+        ? 'italic'
+        : 'normal';
+  const family = normalizeFontName(rawName) || rawName;
+  const data = await file.arrayBuffer();
+  const bytes = new Uint8Array(data);
+  const registered = registerImportedFontBytes(family, bytes, { style, fileName: file.name });
+
+  if (typeof FontFace !== 'undefined' && typeof document !== 'undefined' && document.fonts) {
+    try {
+      const face = new FontFace(family, data.slice(0));
+      await face.load();
+      document.fonts.add(face);
+    } catch {
+      /* Binary registry still holds the TTF for PDF embedding. */
+    }
+  }
+  return registered;
+}
+
+export function getImportedFonts() {
+  return [...userFonts.values()].map((entry) => ({
+    name: entry.name,
+    restricted: Boolean(entry.restricted),
+    variants: Object.keys(entry.variants),
+  }));
+}
+
+/**
+ * Centralized FontResolver: resolves requested (family, bold, italic) to an exact
+ * embeddable TTF specification (imported or bundled SIL-OFL), recording whether it
+ * is an exact match, restricted, or substituted.
+ */
+export function resolveFontSpec(requestedFamily = '', bold = false, italic = false, opts = {}) {
+  const { isTamil = false, needsCurrency = false } = opts;
+  const cleanReq = normalizeFontName(requestedFamily) || (isTamil ? 'Noto Sans Tamil' : 'Times New Roman');
+  const reqKey = cleanReq.toLowerCase();
+  const style = normalizeFontStyle(bold, italic);
+
+  if (isTamil) {
+    const useSerif = /serif/i.test(reqKey);
+    const entry = BUNDLED_FONT_FILES[useSerif ? 'noto serif tamil' : 'noto sans tamil'];
+    const exactMatch = reqKey === entry.family.toLowerCase();
+    return {
+      requestedFamily: cleanReq,
+      requestedWeight: bold ? 'bold' : 'normal',
+      requestedStyle: italic ? 'italic' : 'normal',
+      styleKey: style,
+      resolvedFamily: entry.family,
+      pdfName: entry.pdfName,
+      fileName: entry.files[style] || entry.files.normal,
+      source: 'bundled',
+      exactMatch,
+      substituted: !exactMatch,
+      restricted: false,
+      reason: exactMatch ? 'Bundled offline Tamil font.' : `Original font "${cleanReq}" unavailable; using ${entry.family} for Tamil script.`,
+      bytes: null,
+    };
+  }
+
+  // 1. Check user-imported licensed fonts first (exact match).
+  const imported = getUserFontRecord(cleanReq, style);
+  if (imported) {
+    if (imported.restricted) {
+      const fb = resolveBundledFallback(cleanReq, style, needsCurrency);
+      return {
+        requestedFamily: cleanReq,
+        requestedWeight: bold ? 'bold' : 'normal',
+        requestedStyle: italic ? 'italic' : 'normal',
+        styleKey: style,
+        resolvedFamily: fb.family,
+        pdfName: fb.pdfName,
+        fileName: fb.fileName,
+        source: 'restricted-fallback',
+        exactMatch: false,
+        substituted: true,
+        restricted: true,
+        reason: `Original font "${cleanReq}" forbids embedding (OS/2 fsType=${imported.fsType}); substituted with ${fb.family}.`,
+        bytes: null,
+      };
+    }
+    return {
+      requestedFamily: cleanReq,
+      requestedWeight: bold ? 'bold' : 'normal',
+      requestedStyle: italic ? 'italic' : 'normal',
+      styleKey: style,
+      resolvedFamily: imported.family,
+      pdfName: imported.pdfName,
+      fileName: imported.fileName,
+      source: 'imported',
+      exactMatch: true,
+      substituted: false,
+      restricted: false,
+      reason: 'Loaded from user-imported font file.',
+      bytes: imported.bytes,
+    };
+  }
+
+  // 2. Check exact match in bundled offline SIL-OFL fonts.
+  const exactBundled = BUNDLED_FONT_FILES[reqKey];
+  if (exactBundled) {
+    if (needsCurrency && exactBundled.pdfName !== 'NotoSans') {
+      const noto = BUNDLED_FONT_FILES['noto sans'];
+      return {
+        requestedFamily: cleanReq,
+        requestedWeight: bold ? 'bold' : 'normal',
+        requestedStyle: italic ? 'italic' : 'normal',
+        styleKey: style,
+        resolvedFamily: noto.family,
+        pdfName: noto.pdfName,
+        fileName: noto.files[style] || noto.files.normal,
+        source: 'bundled',
+        exactMatch: false,
+        substituted: true,
+        restricted: false,
+        reason: `Glyph fallback to Noto Sans for currency/math symbols.`,
+        bytes: null,
+      };
+    }
+    return {
+      requestedFamily: cleanReq,
+      requestedWeight: bold ? 'bold' : 'normal',
+      requestedStyle: italic ? 'italic' : 'normal',
+      styleKey: style,
+      resolvedFamily: exactBundled.family,
+      pdfName: exactBundled.pdfName,
+      fileName: exactBundled.files[style] || exactBundled.files.normal,
+      source: 'bundled',
+      exactMatch: true,
+      substituted: false,
+      restricted: false,
+      reason: 'Bundled offline with DOCVIEWER.',
+      bytes: null,
+    };
+  }
+
+  // 3. Metric-compatible bundled substitute.
+  const fb = resolveBundledFallback(cleanReq, style, needsCurrency);
+  return {
+    requestedFamily: cleanReq,
+    requestedWeight: bold ? 'bold' : 'normal',
+    requestedStyle: italic ? 'italic' : 'normal',
+    styleKey: style,
+    resolvedFamily: fb.family,
+    pdfName: fb.pdfName,
+    fileName: fb.fileName,
+    source: 'bundled-substitute',
+    exactMatch: false,
+    substituted: true,
+    restricted: false,
+    reason: SUBSTITUTION_NOTES[reqKey] || `Original font "${cleanReq}" is unavailable offline; substituted with metric-compatible ${fb.family}.`,
+    bytes: null,
+  };
+}
+
+function resolveBundledFallback(cleanReq = '', style = 'normal', needsCurrency = false) {
+  if (needsCurrency) {
+    const noto = BUNDLED_FONT_FILES['noto sans'];
+    return { family: noto.family, pdfName: noto.pdfName, fileName: noto.files[style] || noto.files.normal };
+  }
+  const chain = getRecommendedFallback(cleanReq);
+  for (const name of chain) {
+    const entry = BUNDLED_FONT_FILES[name.toLowerCase()];
+    if (entry) {
+      return { family: entry.family, pdfName: entry.pdfName, fileName: entry.files[style] || entry.files.normal };
+    }
+  }
+  const def = BUNDLED_FONT_FILES['liberation sans'];
+  return { family: def.family, pdfName: def.pdfName, fileName: def.files[style] || def.files.normal };
+}
+
+/**
+ * Build a structured, honest font compatibility report showing original font,
+ * availability status, replacement font, and potential formatting differences.
+ */
+export function buildFontCompatibilityReport(analysis) {
+  const fonts = Array.isArray(analysis?.fonts) ? analysis.fonts : [];
+  const pageMap = analysis?.fontPages || {};
+  const rows = fonts.map((name) => {
+    const spec = resolveFontSpec(name, false, false);
+    return {
+      original: name,
+      status: spec.restricted ? 'restricted' : spec.exactMatch ? (spec.source === 'imported' ? 'imported' : 'available') : 'substituted',
+      replacement: spec.resolvedFamily,
+      exactMatch: spec.exactMatch,
+      restricted: spec.restricted,
+      pages: Array.isArray(pageMap[name]) ? pageMap[name] : [],
+      note: spec.reason,
+    };
+  });
+  return {
+    rows,
+    totalFonts: rows.length,
+    exactCount: rows.filter((r) => r.exactMatch).length,
+    missingCount: rows.filter((r) => !r.exactMatch).length,
+    restrictedCount: rows.filter((r) => r.restricted).length,
+    availableCount: rows.filter((r) => r.exactMatch).length,
+  };
+}
+
+/** Inspect fonts, theme fonts, embedded fonts, scripts and affected pages inside DOCX/PPTX/XLSX. */
+export async function analyzeOfficeFonts(file, zipInput = null) {
+  const fonts = new Set();
+  const fontPages = {};
+  const addFontPage = (rawName, pageNum) => {
+    const clean = normalizeFontName(rawName);
+    if (!clean || clean.startsWith('+') || isGenericFont(clean)) return;
+    fonts.add(clean);
+    if (pageNum) {
+      if (!fontPages[clean]) fontPages[clean] = new Set();
+      fontPages[clean].add(pageNum);
+    }
+  };
+  const embedded = [];
+  const restricted = [];
+  const sampleTextParts = [];
+  let zip = zipInput;
+  if (!zip) {
+    zip = await JSZip.loadAsync(await file.arrayBuffer());
+  }
+
+  const fileName = file?.name || '';
+  const isPptx = /\.pptx$/i.test(fileName) || Boolean(zip.file('ppt/presentation.xml'));
+  const isXlsx = /\.xlsx$/i.test(fileName) || Boolean(zip.file('xl/workbook.xml'));
+
+  const collectAttrFonts = (xml, attrNames, pageNum = 0) => {
+    for (const attr of attrNames) {
+      const re = new RegExp(`${attr}="([^"]+)"`, 'g');
+      let m;
+      while ((m = re.exec(xml))) {
+        addFontPage(m[1].trim(), pageNum);
+      }
+    }
+  };
+
+  if (isPptx) {
+    const themeFiles = Object.keys(zip.files).filter((k) => /^ppt\/theme\/theme\d*\.xml$/i.test(k));
+    const slideFiles = Object.keys(zip.files)
+      .filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
+      .sort((a, b) => Number(a.match(/(\d+)/)?.[1] || 0) - Number(b.match(/(\d+)/)?.[1] || 0));
+    const masterFonts = new Set();
+    for (const path of themeFiles) {
+      const xml = await zip.file(path)?.async('string');
+      if (xml) {
+        const major = xml.match(/<a:majorFont[\s\S]*?<a:latin[^>]*typeface="([^"]+)"/i)?.[1];
+        const minor = xml.match(/<a:minorFont[\s\S]*?<a:latin[^>]*typeface="([^"]+)"/i)?.[1];
+        if (major) masterFonts.add(major);
+        if (minor) masterFonts.add(minor);
+      }
+    }
+    for (let i = 0; i < slideFiles.length; i++) {
+      const xml = await zip.file(slideFiles[i])?.async('string');
+      if (!xml) continue;
+      const before = fonts.size;
+      collectAttrFonts(xml, ['typeface'], i + 1);
+      if (fonts.size === before) {
+        for (const mf of masterFonts) addFontPage(mf, i + 1);
+      }
+      sampleTextParts.push(xml.replace(/<[^>]+>/g, ' ').slice(0, 4000));
+    }
+    if (!fonts.size) {
+      for (const mf of masterFonts) addFontPage(mf, 1);
+    }
+  } else if (isXlsx) {
+    const stylesXml = await zip.file('xl/styles.xml')?.async('string');
+    if (stylesXml) {
+      collectAttrFonts(stylesXml, ['val'], 1);
+      const fontBlocks = stylesXml.match(/<font\b[\s\S]*?<\/font>/gi) || [];
+      for (const blk of fontBlocks) {
+        const m = blk.match(/<name[^>]*val="([^"]+)"/i);
+        if (m) addFontPage(m[1], 1);
+      }
+    }
+  } else {
+    let majorTheme = '';
+    let minorTheme = '';
+    const docThemeFiles = Object.keys(zip.files).filter((k) => /^word\/theme\/theme\d*\.xml$/i.test(k));
+    for (const path of docThemeFiles) {
+      const xml = await zip.file(path)?.async('string');
+      if (!xml) continue;
+      majorTheme = majorTheme || xml.match(/<a:majorFont[\s\S]*?<a:latin[^>]*typeface="([^"]+)"/i)?.[1] || '';
+      minorTheme = minorTheme || xml.match(/<a:minorFont[\s\S]*?<a:latin[^>]*typeface="([^"]+)"/i)?.[1] || '';
+    }
+    const fontTable = await zip.file('word/fontTable.xml')?.async('string');
+    if (fontTable) {
+      const embedMatches = fontTable.match(/<w:embed(?:Regular|Bold|Italic|BoldItalic)\b[^>]*>/g) || [];
+      for (const tag of embedMatches) {
+        embedded.push(tag);
+        if (/subsetted="1"|embedSystemFonts/i.test(tag)) restricted.push(tag);
+      }
+    }
+    const stylesXml = await zip.file('word/styles.xml')?.async('string');
+    const docXml = await zip.file('word/document.xml')?.async('string');
+    if (docXml) {
+      // Split roughly by manual page breaks to report accurate affected page numbers.
+      const segments = docXml.split(/<w:br[^>]*w:type="page"[^>]*\/?>/i);
+      for (let pi = 0; pi < segments.length; pi++) {
+        collectAttrFonts(segments[pi], ['w:ascii', 'w:hAnsi', 'w:cs', 'w:eastAsia'], pi + 1);
+      }
+      sampleTextParts.push(docXml.replace(/<[^>]+>/g, ' ').slice(0, 12000));
+    }
+    if (stylesXml) {
+      collectAttrFonts(stylesXml, ['w:ascii', 'w:hAnsi', 'w:cs', 'w:eastAsia'], 1);
+    }
+    if (majorTheme && docXml && /Theme="major/i.test(docXml)) addFontPage(majorTheme, 1);
+    if (minorTheme && (!fonts.size || (docXml && /Theme="minor/i.test(docXml)))) addFontPage(minorTheme, 1);
+  }
+
+  const allFonts = [...fonts].filter(Boolean).sort();
+  const missing = [];
+  const available = [];
+  const substitutions = [];
+  const fontPagesOut = {};
+  const restrictedList = [];
+
+  for (const name of allFonts) {
+    fontPagesOut[name] = fontPages[name] ? [...fontPages[name]].sort((a, b) => a - b) : [];
+    const spec = resolveFontSpec(name, false, false);
+    if (spec.restricted) {
+      restrictedList.push(name);
+      missing.push(name);
+      substitutions.push({ from: name, to: spec.resolvedFamily, pages: fontPagesOut[name], reason: spec.reason, restricted: true });
+    } else if (spec.exactMatch) {
+      available.push(name);
+    } else {
+      missing.push(name);
+      substitutions.push({ from: name, to: spec.resolvedFamily, pages: fontPagesOut[name], reason: spec.reason, restricted: false });
+    }
+  }
+
+  const scripts = detectScripts(sampleTextParts.join(' '));
+  return {
+    fonts: allFonts,
+    available,
+    missing,
+    restrictedFonts: restrictedList,
+    substitutions,
+    fontPages: fontPagesOut,
+    embeddedCount: embedded.length,
+    restrictedCount: restricted.length + restrictedList.length,
+    scripts,
+    warning: missing.length
+      ? `${missing.length} original font(s) unavailable offline. Compatible metric-matched fonts will be embedded.`
+      : '',
+  };
+}
+
+/** Inspect fonts declared in a PDF (using an already-opened pdfjs doc). */
+export async function analyzePdfFonts(pdfDoc, maxPages = 10) {
+  const fonts = new Set();
+  const fontPages = {};
+  const sampleTextParts = [];
+  const limit = Math.min(pdfDoc?.numPages || 0, maxPages);
+  for (let n = 1; n <= limit; n++) {
+    const page = await pdfDoc.getPage(n);
+    try {
+      const content = await page.getTextContent();
+      const styles = content?.styles || {};
+      for (const info of Object.values(styles)) {
+        const raw = info?.fontFamily || '';
+        const clean = normalizeFontName(raw);
+        if (clean && !isGenericFont(clean)) {
+          fonts.add(clean);
+          if (!fontPages[clean]) fontPages[clean] = new Set();
+          fontPages[clean].add(n);
+        }
+      }
+      const txt = (content?.items || []).map((i) => i.str || '').join(' ');
+      if (txt) sampleTextParts.push(txt.slice(0, 2000));
+    } finally {
+      page.cleanup();
+    }
+  }
+  const allFonts = [...fonts].sort();
+  const available = [];
+  const missing = [];
+  const substitutions = [];
+  const fontPagesOut = {};
+  for (const name of allFonts) {
+    fontPagesOut[name] = fontPages[name] ? [...fontPages[name]].sort((a, b) => a - b) : [];
+    const spec = resolveFontSpec(name, false, false);
+    if (spec.exactMatch) {
+      available.push(name);
+    } else {
+      missing.push(name);
+      substitutions.push({ from: name, to: spec.resolvedFamily, pages: fontPagesOut[name], reason: spec.reason, restricted: spec.restricted });
+    }
+  }
+  const scripts = detectScripts(sampleTextParts.join(' '));
+  return {
+    fonts: allFonts,
+    available,
+    missing,
+    substitutions,
+    fontPages: fontPagesOut,
+    scripts,
+    warning: missing.length
+      ? `${missing.length} original font(s) unavailable offline. Compatible fonts will be used.`
+      : '',
+  };
+}
