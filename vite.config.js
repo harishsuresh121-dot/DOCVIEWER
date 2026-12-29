@@ -1,8 +1,7 @@
-import { defineConfig, loadEnv } from 'vite';
+import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { cpSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { readFeedbackConfig } from './src/docviewer/feedback.js';
 
 // Ship all lazy tools, PDF fonts, CMaps and decoders. A first-time offline
 // native launch must not depend on a previous visit to any tool.
@@ -14,49 +13,41 @@ function offlineAssets() {
         cpSync(`node_modules/pdfjs-dist/${directory}`, `dist/pdfjs/${directory}`, { recursive: true });
       }
       const files = readdirSync('dist', { recursive: true, withFileTypes: true })
-        .filter(entry => entry.isFile() && entry.name !== 'sw.js')
-        .map(entry => `${entry.parentPath}/${entry.name}`.replaceAll('\\', '/').replace(/^dist\//, ''))
+        .filter((entry) => entry.isFile() && entry.name !== 'sw.js')
+        .map((entry) => `${entry.parentPath}/${entry.name}`.replaceAll('\\', '/').replace(/^dist\//, ''))
         .sort();
       const hash = createHash('sha256');
       for (const file of files) hash.update(readFileSync(`dist/${file}`));
       const source = readFileSync('public/sw.js', 'utf8')
         .replace(/'docviewer-[^']+'/, JSON.stringify(`docviewer-${hash.digest('hex').slice(0, 16)}`))
-        .replace(/const APP_SHELL = \[[\s\S]*?\];/, `const APP_SHELL = ${JSON.stringify(['/', ...files.map(file => '/' + file)])};`);
+        .replace(/const APP_SHELL = \[[\s\S]*?\];/, `const APP_SHELL = ${JSON.stringify(['/', ...files.map((file) => '/' + file)])};`);
       writeFileSync('dist/sw.js', source);
     },
   };
 }
 
-// Feedback is the only feature allowed to leave the device. When a real
-// Supabase project is configured, allow exactly that origin in connect-src;
-// everything else stays restricted to bundled/local resources.
-function supabaseCsp(origin, devServer = false) {
+// Strict offline CSP. Vite's dev-only React refresh preamble needs 'unsafe-inline'
+// during local development; production keeps the strict policy.
+function devCsp(devServer = false) {
   return {
-    name: 'supabase-csp',
+    name: 'dev-csp',
     transformIndexHtml(html) {
-      let output = html.replace('__SUPABASE_CONNECT_SRC__', origin || '');
-      // Vite's dev-only React refresh preamble is an inline script. Production
-      // keeps the strict script-src without 'unsafe-inline'.
-      if (devServer) {
-        output = output.replace(
-          "script-src 'self' 'wasm-unsafe-eval'",
-          "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
-        );
-      }
-      return output;
+      if (!devServer) return html;
+      return html.replace(
+        "script-src 'self' 'wasm-unsafe-eval'",
+        "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
+      );
     },
   };
 }
 
-export default defineConfig(({ mode, command }) => {
-  const env = { ...loadEnv(mode, process.cwd(), ''), ...process.env };
-  const feedback = readFeedbackConfig(env);
+export default defineConfig(({ command }) => {
   const buildId = `dv-${new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14)}`;
   return {
     define: {
       __DOCVIEWER_BUILD_ID__: JSON.stringify(buildId),
     },
-    plugins: [react(), supabaseCsp(feedback.configured ? feedback.url : '', command === 'serve'), offlineAssets()],
+    plugins: [react(), devCsp(command === 'serve'), offlineAssets()],
     server: { host: '127.0.0.1' },
     build: {
       rollupOptions: {

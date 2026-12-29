@@ -39,8 +39,7 @@
 
     <!-- Permissions -->
 
-    <!-- INTERNET is used only for optional feedback delivery to Supabase. Every document tool works offline. -->
-    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Permissions: 100% offline. CAMERA is used only when opening the document scanner. -->
     <uses-permission android:name="android.permission.CAMERA" />
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />

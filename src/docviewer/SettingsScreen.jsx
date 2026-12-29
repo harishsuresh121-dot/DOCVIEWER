@@ -7,7 +7,6 @@ import {
   Contrast,
   Globe,
   HelpCircle,
-  MessageSquare,
   FileText,
   Shield,
   ChevronRight,
@@ -279,11 +278,10 @@ export default function SettingsScreen({
       )}
 
       {sheet === 'privacy' && (
-        <Sheet title="Privacy Controls" subtitle="Your files and tools work fully offline. Only feedback uses the internet, and only when you send it." onClose={() => setSheet(null)}>
+        <Sheet title="Privacy Controls" subtitle="Every file, viewer, OCR model, and conversion tool runs 100% offline on your device." onClose={() => setSheet(null)}>
           <div className="dv-privacy-facts">
             <p><ShieldCheck size={17} /> Documents are saved only in this app’s private storage on this device.</p>
-            <p><ShieldCheck size={17} /> No account, cloud sync, ads, analytics or subscriptions.</p>
-            <p><ShieldCheck size={17} /> Feedback is optional: your message and basic app details go to the developer’s Supabase project. Offline feedback stays queued on this device until it can be sent.</p>
+            <p><ShieldCheck size={17} /> No account, cloud sync, backend server, ads, analytics or subscriptions.</p>
             <p><ShieldCheck size={17} /> Files leave the app only when you choose Share or Download.</p>
           </div>
           <h3 className="dv-privacy-subhead">On-device preferences</h3>
@@ -328,7 +326,6 @@ export default function SettingsScreen({
             <li><Type size={17} /><span><strong>Personal appearance</strong>Accent colours, font size, theme and app icon choices are saved on this device.</span></li>
             <li><Eye size={17} /><span><strong>Privacy controls</strong>On-device thumbnail, reading position and haptic preferences.</span></li>
             <li><RefreshCw size={17} /><span><strong>Safer file handling</strong>Confirmation dialogs for permanent deletion, undo for Recycle Bin moves, and clear cache without touching documents.</span></li>
-            <li><MessageSquare size={17} /><span><strong>Feedback that sends</strong>Feedback and feature ideas go to the developer’s Supabase project. If you are offline, they wait on this device and send automatically when you reconnect.</span></li>
           </ul>
         </Sheet>
       )}

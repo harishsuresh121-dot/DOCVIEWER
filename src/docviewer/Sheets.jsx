@@ -9,12 +9,6 @@ import AppLogo, { APP_LOGOS, DEFAULT_APP_LOGO } from './AppLogo';
 import { formatDate, formatSize, getScanCrop, setScanCrop, TYPE_LABEL } from './store';
 import { toolCtaKey } from './tools';
 import { LANGUAGES, useI18n } from './i18n';
-import {
-  MAX_FEEDBACK_LENGTH,
-  feedbackConfigured,
-  getQueuedFeedbackCount,
-  submitFeedback,
-} from './feedback';
 
 export function Sheet({ title, subtitle, onClose, children, footer, wide = false }) {
   const { t } = useI18n();
@@ -123,22 +117,7 @@ const SCAN_OPTIONS = [
 
 export function InfoSheet({ kind, onClose, onOpenFiles, notify, theme = 'dark', onTheme, logo = DEFAULT_APP_LOGO, onLogo }) {
   const { t, lang, setLang } = useI18n();
-  const [message, setMessage] = useState('');
-  const [sending, setSending] = useState(false);
-  const [failed, setFailed] = useState('');
   const [scanChoice, setScanChoiceState] = useState(getScanCrop);
-  const [online, setOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine !== false));
-
-  useEffect(() => {
-    const goOnline = () => setOnline(true);
-    const goOffline = () => setOnline(false);
-    window.addEventListener('online', goOnline);
-    window.addEventListener('offline', goOffline);
-    return () => {
-      window.removeEventListener('online', goOnline);
-      window.removeEventListener('offline', goOffline);
-    };
-  }, []);
 
   if (kind === 'theme') {
     return (
@@ -247,105 +226,6 @@ export function InfoSheet({ kind, onClose, onOpenFiles, notify, theme = 'dark', 
         <button className="dv-primary" onClick={onClose}>
           {t('common.done')}
         </button>
-      </Sheet>
-    );
-  }
-
-  if (kind === 'feature' || kind === 'feedback') {
-    const isFeature = kind === 'feature';
-    const configured = feedbackConfigured();
-    const pending = getQueuedFeedbackCount();
-    const note = !configured
-      ? 'Feedback is not connected yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to your .env file, then rebuild the app.'
-      : online
-        ? 'Sent over a secure connection and stored in the developer’s Supabase project. Only your message, app version, platform and language are included.'
-        : 'You’re offline. Your message will be saved on this device and sent automatically when you’re back online.';
-    const label = sending
-      ? 'Sending…'
-      : isFeature
-        ? (online ? 'Send request' : 'Save request')
-        : (online ? 'Send feedback' : 'Save feedback');
-
-    async function sendMessage() {
-      if (sending || !message.trim() || !configured) return;
-      setSending(true);
-      setFailed('');
-      let result;
-      try {
-        result = await submitFeedback({
-          kind: isFeature ? 'feature' : 'feedback',
-          message,
-          language: lang,
-        });
-      } catch (error) {
-        setSending(false);
-        setFailed(error?.message || 'Could not send your feedback. Please try again.');
-        return;
-      }
-      setSending(false);
-      if (result.status === 'sent') {
-        notify(isFeature ? 'Thanks — your feature request was sent.' : 'Thanks — your feedback was sent.');
-        onClose();
-        return;
-      }
-      if (result.status === 'queued') {
-        if (result.offline) {
-          notify(isFeature
-            ? 'You’re offline. Your feature request is saved and will be sent when you’re back online.'
-            : 'You’re offline. Your feedback is saved and will be sent when you’re back online.');
-        } else {
-          notify(isFeature
-            ? 'The feedback service is unreachable. Your feature request is saved and will be sent automatically.'
-            : 'The feedback service is unreachable. Your feedback is saved and will be sent automatically.');
-        }
-        onClose();
-        return;
-      }
-      if (result.status === 'unconfigured') {
-        setFailed('Feedback is not connected yet. Add your Supabase project URL and anon key to .env, then rebuild the app.');
-        return;
-      }
-      setFailed(result.message || 'Could not send your feedback. Please try again.');
-    }
-
-    return (
-      <Sheet
-        title={isFeature ? 'Send a feature request' : 'Send feedback'}
-        subtitle={isFeature ? 'Suggest a tool or improvement for DOCVIEWER.' : 'Tell us what’s working or what could be better.'}
-        onClose={() => !sending && onClose()}
-        footer={
-          <button
-            className="dv-primary"
-            disabled={sending || !message.trim() || !configured}
-            onClick={sendMessage}
-          >
-            {label}
-          </button>
-        }
-      >
-        <textarea
-          className="dv-message"
-          disabled={sending}
-          rows={6}
-          maxLength={MAX_FEEDBACK_LENGTH}
-          value={message}
-          onChange={(event) => setMessage(event.target.value)}
-          placeholder={isFeature ? 'I would love a tool that…' : 'What should we know?'}
-        />
-        <div className="dv-feedback-count" aria-hidden="true">
-          {message.length} / {MAX_FEEDBACK_LENGTH}
-        </div>
-        {failed && (
-          <p className="dv-tool-error" role="alert">
-            {failed}
-          </p>
-        )}
-        <p className={`dv-fineprint${configured ? '' : ' is-warning'}`}>{note}</p>
-        {configured && pending > 0 && (
-          <p className="dv-fineprint">
-            {pending === 1 ? '1 saved message is waiting to send.' : `${pending} saved messages are waiting to send.`}
-          </p>
-        )}
       </Sheet>
     );
   }

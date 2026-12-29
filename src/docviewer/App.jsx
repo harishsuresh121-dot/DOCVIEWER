@@ -40,7 +40,6 @@ import { imagesToPdf, textToPdf } from './pdfTools';
 import { getLang, useI18n } from './i18n';
 import AppLogo, { APP_LOGOS, DEFAULT_APP_LOGO } from './AppLogo';
 import { applyAppearance, getPrefs, recordToolUsage, savePrefs, haptic } from './prefs';
-import { flushFeedbackOutbox } from './feedback';
 import { clearThumbnailCache, dropThumbnail } from './thumbnails';
 import './docviewer.css';
 
@@ -258,7 +257,7 @@ export default function App() {
               body:
                 'Your documents, one tap away.\n\n' +
                 'Open PDF, Word, Excel, PowerPoint and text files from this device. Use Create & Convert to turn images and notes into clean PDFs.\n\n' +
-                'Your documents and every tool stay on this device. No account needed. Sending feedback is the only optional online feature.\n\n' +
+                'Your documents and every tool stay 100% offline on this device. No account, no cloud, and no uploads.\n\n' +
                 'Tips\n' +
                 '• Tap the search field to find any file instantly.\n' +
                 '• Star a file to keep it in Favorites.\n' +
