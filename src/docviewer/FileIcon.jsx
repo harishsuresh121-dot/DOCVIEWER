@@ -19,6 +19,7 @@ import {
   Presentation,
   FolderOpen,
   Sparkles,
+  ScanText,
 } from 'lucide-react';
 
 const palettes = {
@@ -137,6 +138,7 @@ const toolArt = {
   protect: LockKeyhole,
   unlock: LockKeyholeOpen,
   'image-pdf': Images,
+  'image-ocr': ScanText,
   'scan-pdf': ScanLine,
   'create-pdf': FilePlus2,
   'create-txt': FileText,
@@ -157,6 +159,7 @@ const toolArt = {
 
 export const toolTone = {
   'image-pdf': '#ff8a3c',
+  'image-ocr': '#ff6500',
   'scan-pdf': '#27d3c0',
   'create-pdf': '#ff5a48',
   'create-txt': '#8ea5c6',

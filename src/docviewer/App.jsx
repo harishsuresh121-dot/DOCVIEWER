@@ -45,6 +45,7 @@ import './docviewer.css';
 
 const ToolWorkbench = lazy(() => import('./ToolWorkbench'));
 const BatchConvert = lazy(() => import('./BatchConvert'));
+const OcrTool = lazy(() => import('./OcrTool'));
 import { validRename } from './pdfOperations';
 
 const MAX_FILE_SIZE = 80 * 1024 * 1024;
@@ -1358,7 +1359,16 @@ export default function App() {
           />
         </Suspense>
       )}
-      {workTool && workTool !== 'batch-convert' && (
+      {workTool === 'image-ocr' && (
+        <Suspense fallback={<div className="dv-busy"><span className="dv-spinner" /></div>}>
+          <OcrTool
+            library={files}
+            onSave={saveOutput}
+            onClose={() => setWorkTool(null)}
+          />
+        </Suspense>
+      )}
+      {workTool && workTool !== 'batch-convert' && workTool !== 'image-ocr' && (
         <Suspense fallback={<div className="dv-busy"><span className="dv-spinner" /></div>}>
           <ToolWorkbench
             key={workTool}

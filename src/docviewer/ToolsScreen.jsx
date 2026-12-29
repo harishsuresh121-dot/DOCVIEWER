@@ -6,7 +6,7 @@ import { useI18n } from './i18n';
 
 const GROUPS = [
   ['CREATE', ['scan-pdf', 'image-pdf', 'create-pdf', 'create-txt']],
-  ['CONVERT', ['batch-convert', 'pdf-word', 'word-pdf', 'pdf-image', 'ppt-pdf', 'pdf-ppt', 'excel-pdf', 'pdf-excel', 'pdf-txt', 'extract-images']],
+  ['CONVERT', ['image-ocr', 'batch-convert', 'pdf-word', 'word-pdf', 'pdf-image', 'ppt-pdf', 'pdf-ppt', 'excel-pdf', 'pdf-excel', 'pdf-txt', 'extract-images']],
   ['EDIT AND ORGANIZE', ['annotate', 'fill-sign', 'merge', 'split', 'manage-pages', 'compress', 'add-watermark', 'add-page-numbers', 'crop-pdf', 'remove-blank-pages']],
   ['SECURITY', ['protect', 'unlock']],
   ['FILE MANAGEMENT', ['file-manager', 'recycle']],
@@ -17,6 +17,7 @@ const LABELS = {
   'image-pdf': 'Image to PDF',
   'create-pdf': 'Create PDF',
   'create-txt': 'Create Text File',
+  'image-ocr': 'Image to Text (OCR)',
   'batch-convert': 'Batch Convert',
   'pdf-word': 'PDF to Word',
   'word-pdf': 'Word to PDF',
