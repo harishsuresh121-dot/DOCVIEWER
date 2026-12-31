@@ -27,6 +27,7 @@ import {
   ShieldCheck,
   ZoomIn,
   WifiOff,
+  Download,
 } from 'lucide-react';
 import { getScanCrop } from './store';
 import { languageByCode, useI18n } from './i18n';
@@ -137,6 +138,7 @@ export default function SettingsScreen({
           />
           <Row Icon={ScanLine} title={t('settings.scanCrop')} subtitle={scanLabel} onClick={() => onDialog('scan')} chevron />
           <Row Icon={ZoomIn} title="Zoom & Gestures" subtitle="Pinch-to-zoom, double-tap and remembered zoom" onClick={() => setSheet('zoom')} chevron />
+          <Row Icon={Download} title="Storage & Downloads" subtitle={prefs.autoSaveDownloads !== false ? 'Auto-save to Downloads/DOCVIEWER/' : 'Manual download only'} onClick={() => setSheet('downloads')} chevron />
         </div>
 
         <h2 className="dv-group-label">{t('settings.display')}</h2>
@@ -190,7 +192,7 @@ export default function SettingsScreen({
         <div className="dv-settings-group">
           <Row Icon={HelpCircle} title={t('settings.faq')} subtitle="Answers about files, privacy and offline use" onClick={() => onDialog('faq')} chevron />
           <Row Icon={Sparkles} title="What’s New" subtitle={`Version ${APP_VERSION} highlights`} onClick={() => setSheet('whatsNew')} chevron />
-          <Row Icon={Share2} title={t('settings.shareApp')} subtitle="Tell someone about DOCVIEWER" onClick={onShare} chevron />
+          <Row Icon={Share2} title={t('settings.shareApp')} subtitle="Share Android APK link or GitHub release" onClick={() => setSheet('shareApp')} chevron />
           <Row Icon={ShieldCheck} title={t('settings.privacy')} subtitle="How DOCVIEWER handles your data" onClick={() => onDialog('privacy')} chevron />
           <Row Icon={FileText} title={t('settings.terms')} subtitle="How DOCVIEWER works" onClick={() => onDialog('terms')} chevron />
           <Row Icon={Info} title="About DOCVIEWER" subtitle={`Version ${APP_VERSION}`} onClick={() => setSheet('about')} chevron />
@@ -454,6 +456,36 @@ export default function SettingsScreen({
         </Sheet>
       )}
 
+      {sheet === 'downloads' && (
+        <Sheet title="Storage & Downloads" subtitle="Control how converted files are saved to your device." onClose={() => setSheet(null)}>
+          <div className="dv-settings-group">
+            {[
+              ['autoSaveDownloads', 'Automatically save converted files', 'Save directly to Downloads/DOCVIEWER/ on Android or start download on web'],
+              ['createSubfolder', 'Create DOCVIEWER subfolder', 'Organize exports inside Downloads/DOCVIEWER/'],
+              ['preventOverwrite', 'Prevent overwriting duplicates', 'Auto-number duplicate filenames like Report (1).pdf'],
+              ['saveBatchAsZip', 'Save batch outputs as ZIP', 'Bundle multi-file batch results into a single archive'],
+              ['openAfterConvert', 'Open file after conversion', 'Automatically launch viewer when conversion finishes'],
+              ['addConvertedToRecent', 'Add converted files to Recent', 'Show newly converted documents in Recent Files'],
+            ].map(([key, title, subtitle]) => {
+              const on = Boolean(prefs[key]);
+              return (
+                <Row
+                  key={key}
+                  Icon={Download}
+                  title={title}
+                  subtitle={subtitle}
+                  role="switch"
+                  checked={on}
+                  onClick={() => onPrefs({ [key]: !on })}
+                  trailing={<Switch on={on} />}
+                />
+              );
+            })}
+          </div>
+          <p className="dv-fineprint">On Android 10+, files save via MediaStore into public Downloads/DOCVIEWER/ with no extra storage permission required. On iOS, files save to On My iPhone/DOCVIEWER (Files app). On web browsers, automatic download is subject to browser download permissions.</p>
+        </Sheet>
+      )}
+
       {sheet === 'offline' && (
         <Sheet title="Offline Resources" subtitle="Actual local status for every DOCVIEWER engine and font bundle." onClose={() => setSheet(null)}>
           <dl className="dv-info-list">
@@ -469,6 +501,28 @@ export default function SettingsScreen({
           <p className="dv-fineprint">Every core viewer, converter, PDF editor, Batch Convert queue, HarfBuzz Indic shaper, Tesseract English/Tamil OCR engine, and multilingual PDF creator is bundled locally for offline use. No document ever leaves this device.</p>
         </Sheet>
       )}
+
+      {sheet === 'shareApp' && (() => {
+        const apkUrl = 'https://github.com/harishsuresh121-dot/DOCVIEWER/releases/latest/download/docviewer.apk';
+        const releaseUrl = 'https://github.com/harishsuresh121-dot/DOCVIEWER/releases/latest';
+        const shareText = lang === 'ta'
+          ? `DOCVIEWER – ஆவணங்கள் படிக்க, மாற்ற, திருத்த மற்றும் நிர்வகிக்க ஆஃப்லைன் செயலி.\n\nஇலவசம் • ஆஃப்லைன் • விளம்பரமில்லை\n\nAndroid APK பதிவிறக்கம்:\n${apkUrl}`
+          : `Try DOCVIEWER – Your all-in-one document reader, PDF converter, scanner and file manager.\n\nRead, convert, edit and organize your documents offline.\n\nFree • Offline • No Ads\n\nDownload DOCVIEWER for Android:\n${apkUrl}`;
+        return (
+          <Sheet title={t('settings.shareApp')} subtitle="Free · Offline · No Ads" onClose={() => setSheet(null)}>
+            <p className="dv-sheet-text" style={{ whiteSpace: 'pre-line', fontSize: 13 }}>{shareText}</p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 12 }}>
+              <button type="button" className="dv-primary" onClick={() => { setSheet(null); onShare?.(shareText, apkUrl); }}>Share App</button>
+              <button type="button" className="dv-secondary" onClick={async () => {
+                try { await navigator.clipboard.writeText(apkUrl); notify?.('Download link copied.'); }
+                catch { notify?.(apkUrl); }
+              }}>Copy Download Link</button>
+              <a href={releaseUrl} target="_blank" rel="noopener noreferrer" className="dv-secondary" style={{ textAlign: 'center', textDecoration: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: 44 }}>Open GitHub Release</a>
+              <a href={apkUrl} target="_blank" rel="noopener noreferrer" className="dv-secondary" style={{ textAlign: 'center', textDecoration: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: 44 }}>Download APK</a>
+            </div>
+          </Sheet>
+        );
+      })()}
 
       {sheet === 'about' && (
         <Sheet title="About DOCVIEWER" subtitle={`Version ${APP_VERSION}`} onClose={() => setSheet(null)}>

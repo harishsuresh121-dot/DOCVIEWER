@@ -1,14 +1,22 @@
 import React, { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import { X, Star, Download, Trash2, FileWarning, Pencil, Share2 } from 'lucide-react';
+import { X, Star, Download, Trash2, FileWarning, Pencil, Share2, ExternalLink, Copy, AlertTriangle } from 'lucide-react';
 import { applyWordLayout } from './wordLayout';
+import { sanitizeOoxmlZipBytes } from './xmlSanitize';
+import {
+  detectPlainTextLinks,
+  isMisleadingLink,
+  normalizeSafeUrl,
+  openExternalLink,
+} from './hyperlinks';
 import DOMPurify from 'dompurify';
 import { FileIcon } from './FileIcon';
 import { formatSize, saveBlob, shareFile } from './store';
 import { useI18n } from './i18n';
 import ZoomSurface from './ZoomSurface';
+import SpreadsheetViewer, { buildSheetModel } from './SpreadsheetViewer';
+import ZipViewer from './ZipViewer';
 
 const PdfReader = lazy(() => import('./PdfReader'));
-const SHEET_ROW_LIMIT = 300;
 
 export default function ViewerModal({ file, onClose, onStar, onTrash, onRename, onProgress, notify, readingProgress = true }) {
   const { t } = useI18n();
@@ -22,6 +30,7 @@ export default function ViewerModal({ file, onClose, onStar, onTrash, onRename, 
   const [docFormatted, setDocFormatted] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [linkSheet, setLinkSheet] = useState(null);
   const docxHostRef = useRef(null);
   const docHostRef = useRef(null);
   const pptxHostRef = useRef(null);
@@ -90,8 +99,9 @@ export default function ViewerModal({ file, onClose, onStar, onTrash, onRename, 
         frameDoc.open();
         frameDoc.write('<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:#e8e9ec;}body{padding:0;}</style></head><body></body></html>');
         frameDoc.close();
-        const data = await blob.arrayBuffer();
-        assertZip(data);
+        const rawData = await blob.arrayBuffer();
+        assertZip(rawData);
+        const data = await sanitizeOoxmlZipBytes(rawData).catch(() => rawData);
         const { renderAsync } = await import('docx-preview');
         await renderAsync(data, frameDoc.body, frameDoc.body, {
           className: 'docx',
@@ -113,14 +123,105 @@ export default function ViewerModal({ file, onClose, onStar, onTrash, onRename, 
         }
         if (!active) return;
         await applyWordLayout(frameDoc.body, data);
-        const firstPage = frameDoc.querySelector('section.docx') || frameDoc.querySelector('.docx');
-        if (firstPage) {
-          const available = Math.max(240, frame.clientWidth || target.clientWidth || 360);
-          const natural = firstPage.getBoundingClientRect().width || firstPage.scrollWidth || 816;
-          if (natural > available + 1) {
-            frameDoc.documentElement.style.zoom = String(available / natural);
+        // Safely linkify plain-text URLs/emails/phones without altering existing embedded <a> links.
+        try {
+          const walker = frameDoc.createTreeWalker(frameDoc.body, NodeFilter.SHOW_TEXT);
+          const textNodes = [];
+          let cur;
+          while ((cur = walker.nextNode())) {
+            const p = cur.parentElement;
+            if (!p || p.closest('a, style, script')) continue;
+            if (/(?:https?:\/\/|www\.|mailto:|tel:|sms:|@|\.[a-z]{2,}\b)/i.test(cur.nodeValue || '')) {
+              textNodes.push(cur);
+            }
           }
+          for (const node of textNodes.slice(0, 400)) {
+            const parts = detectPlainTextLinks(node.nodeValue || '');
+            if (!parts.some((pt) => pt.type === 'link')) continue;
+            const frag = frameDoc.createDocumentFragment();
+            for (const pt of parts) {
+              if (pt.type === 'link') {
+                const a = frameDoc.createElement('a');
+                a.href = pt.url;
+                a.textContent = pt.text;
+                a.setAttribute('data-dv-auto', '1');
+                a.style.cssText = 'color:#1d4ed8;text-decoration:underline;cursor:pointer;';
+                frag.appendChild(a);
+              } else {
+                frag.appendChild(frameDoc.createTextNode(pt.text));
+              }
+            }
+            node.replaceWith(frag);
+          }
+        } catch {
+          /* Best-effort plain-text link detection */
         }
+        // Intercept every embedded & auto-detected hyperlink click inside the Word iframe securely.
+        frameDoc.addEventListener('click', (ev) => {
+          const a = ev.target?.closest?.('a[href]');
+          if (!a) return;
+          const href = a.getAttribute('href') || '';
+          if (href.startsWith('#')) {
+            ev.preventDefault();
+            const targetId = href.slice(1);
+            const dest = frameDoc.getElementById(targetId) || frameDoc.querySelector(`[name="${targetId}"]`);
+            dest?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            return;
+          }
+          ev.preventDefault();
+          handleOpenLink(href, a.textContent || '');
+        });
+        frameDoc.addEventListener('contextmenu', (ev) => {
+          const a = ev.target?.closest?.('a[href]');
+          if (!a) return;
+          const href = a.getAttribute('href') || '';
+          if (href.startsWith('#')) return;
+          ev.preventDefault();
+          openLinkMenu({ url: href, text: a.textContent || '' });
+        });
+        const minViewportH = Math.max(480, target.parentElement?.clientHeight || 600);
+        const syncFrameSize = () => {
+          if (!active || !frame.isConnected) return;
+          const firstPage = frameDoc.querySelector('section.docx') || frameDoc.querySelector('.docx');
+          let zoomFactor = 1;
+          if (firstPage) {
+            const available = Math.max(240, target.clientWidth || frame.clientWidth || 360);
+            frameDoc.documentElement.style.zoom = '1';
+            const natural = firstPage.getBoundingClientRect().width || firstPage.scrollWidth || 816;
+            if (natural > available + 1) {
+              zoomFactor = available / natural;
+              frameDoc.documentElement.style.zoom = String(zoomFactor);
+            }
+          }
+          // Measure rendered height after zoom so every page renders without a cramped 320px box
+          // or nested scrollbar, while ZoomSurface handles smooth scrolling & pinch-to-zoom.
+          frame.style.height = '1px';
+          const pages = [...frameDoc.querySelectorAll('section.docx')];
+          let contentH = 0;
+          if (pages.length) {
+            const maxBottom = pages.reduce((max, el) => Math.max(max, el.getBoundingClientRect().bottom), 0);
+            contentH = Math.ceil(maxBottom + 24);
+          } else {
+            contentH = Math.ceil((frameDoc.body.getBoundingClientRect().height || 0) + 24);
+          }
+          const finalH = Math.max(minViewportH, contentH);
+          frame.style.height = `${finalH}px`;
+        };
+        syncFrameSize();
+        frameDoc.documentElement.style.overflow = 'hidden';
+        frameDoc.body.style.overflow = 'hidden';
+        // Re-measure once images finish decoding or viewport resizes.
+        const onImg = () => syncFrameSize();
+        for (const img of frameDoc.querySelectorAll('img')) {
+          if (!img.complete) img.addEventListener('load', onImg, { once: true });
+        }
+        const onWinResize = () => syncFrameSize();
+        window.addEventListener('resize', onWinResize);
+        const origRemove = frame.remove.bind(frame);
+        frame.remove = () => {
+          window.removeEventListener('resize', onWinResize);
+          origRemove();
+        };
       } catch (styledError) {
         target.replaceChildren();
         hostFrame = null;
@@ -152,8 +253,9 @@ export default function ViewerModal({ file, onClose, onStar, onTrash, onRename, 
       const target = pptxHostRef.current;
       if (!target) throw new Error(t('viewer.pptxError'));
       try {
-        const data = await blob.arrayBuffer();
-        assertZip(data);
+        const rawData = await blob.arrayBuffer();
+        assertZip(rawData);
+        const data = await sanitizeOoxmlZipBytes(rawData).catch(() => rawData);
         const { init } = await import('pptx-preview');
         const style = getComputedStyle(target);
         const padding = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
@@ -199,11 +301,11 @@ export default function ViewerModal({ file, onClose, onStar, onTrash, onRename, 
           await renderDocx(blob, file.ext);
         } else if (file.type === 'excel') {
           const XLSX = await import('xlsx');
-          const workbook = XLSX.read(await blob.arrayBuffer());
-          const sheets = workbook.SheetNames.map((name) => {
-            const all = XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, blankrows: false });
-            return { name, total: all.length, rows: all.slice(0, SHEET_ROW_LIMIT) };
-          });
+          const workbook = XLSX.read(await blob.arrayBuffer(), { cellNF: true, cellText: true, cellDates: true });
+          const sheets = workbook.SheetNames.map((name) => ({
+            name,
+            ...buildSheetModel(workbook.Sheets[name], XLSX),
+          }));
           if (active) setSheet({ sheets, active: 0 });
         } else if (file.type === 'ppt') {
           await renderPptx(blob, file.ext);
@@ -269,12 +371,42 @@ export default function ViewerModal({ file, onClose, onStar, onTrash, onRename, 
     }
   }
 
+  function openLinkMenu({ url: rawUrl, text: label = '' }) {
+    const check = normalizeSafeUrl(rawUrl);
+    if (!check.ok) {
+      notify?.(check.reason || 'Blocked unsafe link.');
+      return;
+    }
+    setLinkSheet({
+      url: check.url,
+      host: check.host,
+      app: check.app,
+      label: label || check.url,
+      misleading: Boolean(check.suspicious) || isMisleadingLink(label, check.url),
+      warning: check.suspiciousReason || (isMisleadingLink(label, check.url) ? `Displayed text does not match actual destination (${check.host}).` : ''),
+    });
+  }
+
+  async function handleOpenLink(rawUrl, displayText = '') {
+    const check = normalizeSafeUrl(rawUrl);
+    if (!check.ok) {
+      notify?.(check.reason || 'Blocked unsafe link.');
+      return;
+    }
+    // Warn before opening suspicious or misleading links!
+    if (check.suspicious || isMisleadingLink(displayText, check.url)) {
+      openLinkMenu({ url: check.url, text: displayText });
+      return;
+    }
+    const res = await openExternalLink(check.url);
+    if (!res.ok) notify?.(res.reason || 'Could not open link.');
+  }
+
   const hasOfficeFrame =
     !error &&
     !loading &&
     ((file.type === 'word' && file.ext !== 'doc' && !text) ||
       (file.type === 'ppt' && file.ext !== 'ppt' && !message));
-  const activeSheet = sheet?.sheets?.[sheet.active];
 
   return (
     <div className="dv-viewer" role="dialog" aria-modal="true" aria-label={t('viewer.aria', { 0: file.name })}>
@@ -329,6 +461,8 @@ export default function ViewerModal({ file, onClose, onStar, onTrash, onRename, 
               blob={file.blob}
               initialProgress={readingProgress ? file.progress : null}
               onProgress={(page, pages) => onProgress?.(file.id, page, pages)}
+              onOpenLink={handleOpenLink}
+              onLinkMenu={openLinkMenu}
             />
           </Suspense>
         )}
@@ -343,7 +477,29 @@ export default function ViewerModal({ file, onClose, onStar, onTrash, onRename, 
 
         {!error && file.type === 'txt' && !html && !loading && (
           <ZoomSurface docKey={`${file.name}-${file.size}`} maxScale={5}>
-            <pre className="dv-text-preview">{text || t('viewer.emptyFile')}</pre>
+            <pre className="dv-text-preview">
+              {text ? detectPlainTextLinks(text).map((part, idx) => (
+                part.type === 'link' ? (
+                  <a
+                    key={idx}
+                    href={part.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="dv-auto-link"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      handleOpenLink(part.url, part.text);
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      openLinkMenu({ url: part.url, text: part.text });
+                    }}
+                  >
+                    {part.text}
+                  </a>
+                ) : part.text
+              )) : t('viewer.emptyFile')}
+            </pre>
           </ZoomSurface>
         )}
 
@@ -362,7 +518,27 @@ export default function ViewerModal({ file, onClose, onStar, onTrash, onRename, 
 
         {!error && file.type === 'ppt' && (
           <ZoomSurface docKey={`${file.name}-${file.size}`} maxScale={5}>
-            <div ref={pptxHostRef} className="dv-pptx-preview" style={{ display: message || file.ext === 'ppt' ? 'none' : 'block' }} />
+            <div
+              ref={pptxHostRef}
+              className="dv-pptx-preview"
+              style={{ display: message || file.ext === 'ppt' ? 'none' : 'block' }}
+              onClick={(e) => {
+                const a = e.target?.closest?.('a[href]');
+                if (!a) return;
+                const href = a.getAttribute('href') || '';
+                if (!href || href.startsWith('#')) return;
+                e.preventDefault();
+                handleOpenLink(href, a.textContent || '');
+              }}
+              onContextMenu={(e) => {
+                const a = e.target?.closest?.('a[href]');
+                if (!a) return;
+                const href = a.getAttribute('href') || '';
+                if (!href || href.startsWith('#')) return;
+                e.preventDefault();
+                openLinkMenu({ url: href, text: a.textContent || '' });
+              }}
+            />
             {!loading && slideCount > 0 && <p className="dv-slide-count">{t('viewer.slideCount', { 0: slideCount })}</p>}
             {!loading && file.ext === 'ppt' && text && (
               <>
@@ -380,43 +556,15 @@ export default function ViewerModal({ file, onClose, onStar, onTrash, onRename, 
           </div>
         )}
 
-        {!error && html && <iframe title={file.name} className="dv-doc-preview" sandbox="" srcDoc={html} />}
+        {!error && html && <iframe title={file.name} className="dv-doc-preview dv-html-full" sandbox="" srcDoc={html} />}
 
-        {!error && sheet && activeSheet && (
+        {!error && sheet && (
           <ZoomSurface docKey={`${file.name}-${file.size}`} maxScale={5}>
-          <div className="dv-sheet-preview">
-            {sheet.sheets.length > 1 && (
-              <div className="dv-sheet-tabs" role="tablist" aria-label={t('viewer.sheetsAria')}>
-                {sheet.sheets.map((item, index) => (
-                  <button
-                    key={item.name + index}
-                    type="button"
-                    role="tab"
-                    aria-selected={index === sheet.active}
-                    className={index === sheet.active ? 'selected' : ''}
-                    onClick={() => setSheet((previous) => ({ ...previous, active: index }))}
-                  >
-                    {item.name}
-                  </button>
-                ))}
-              </div>
-            )}
-            <p className="dv-sheet-name">{activeSheet.name}</p>
-            <table>
-              <tbody>
-                {activeSheet.rows.map((row, rowIndex) => (
-                  <tr key={rowIndex}>
-                    {row.map((cell, cellIndex) => (
-                      <td key={cellIndex}>{cell ?? ''}</td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            {activeSheet.total > activeSheet.rows.length && (
-              <p className="dv-sheet-limit">{t('viewer.rowLimit', { 0: activeSheet.rows.length, 1: activeSheet.total })}</p>
-            )}
-          </div>
+            <SpreadsheetViewer
+              sheets={sheet.sheets}
+              onOpenLink={handleOpenLink}
+              onLinkMenu={openLinkMenu}
+            />
           </ZoomSurface>
         )}
 
@@ -429,6 +577,10 @@ export default function ViewerModal({ file, onClose, onStar, onTrash, onRename, 
           </div>
         )}
 
+        {!error && file.type === 'zip' && (
+          <ZipViewer blob={file.blob} fileName={file.name} notify={notify} />
+        )}
+
         {!error && file.type === 'other' && (
           <div className="dv-viewer-message">
             <FileWarning size={40} strokeWidth={1.4} />
@@ -438,6 +590,72 @@ export default function ViewerModal({ file, onClose, onStar, onTrash, onRename, 
           </div>
         )}
       </div>
+      {linkSheet && (
+        <div
+          className="dv-sheet-backdrop"
+          style={{ zIndex: 260 }}
+          onMouseDown={(e) => e.target === e.currentTarget && setLinkSheet(null)}
+        >
+          <section className="dv-sheet" role="dialog" aria-modal="true" aria-label="Link actions">
+            <div className="dv-sheet-grip" />
+            <header className="dv-sheet-head">
+              <div>
+                <h2>{linkSheet.app?.label || 'Open Link'}</h2>
+                <p style={{ wordBreak: 'break-all' }}>{linkSheet.host}</p>
+              </div>
+              <button type="button" aria-label="Close" onClick={() => setLinkSheet(null)}><X size={20} /></button>
+            </header>
+            {linkSheet.misleading && (
+              <div className="dv-compare-warn" role="alert" style={{ marginBottom: 10 }}>
+                <AlertTriangle size={16} />
+                <div>
+                  <strong>Check this destination carefully</strong>
+                  <small>{linkSheet.warning}</small>
+                </div>
+              </div>
+            )}
+            <p className="dv-sheet-text" style={{ wordBreak: 'break-all', fontSize: 12.5 }}>{linkSheet.url}</p>
+            <div className="dv-save-actions" style={{ flexDirection: 'column' }}>
+              <button
+                type="button"
+                className="dv-primary"
+                onClick={async () => {
+                  const target = linkSheet.url;
+                  setLinkSheet(null);
+                  const res = await openExternalLink(target);
+                  if (!res.ok) notify?.(res.reason || 'Could not open link.');
+                }}
+              >
+                <ExternalLink size={16} /> Open in {linkSheet.app?.label || 'Browser'}
+              </button>
+              <button
+                type="button"
+                className="dv-secondary"
+                onClick={async () => {
+                  try { await navigator.clipboard.writeText(linkSheet.url); notify?.('Link copied.'); }
+                  catch { notify?.('Could not copy link.'); }
+                  setLinkSheet(null);
+                }}
+              >
+                <Copy size={16} /> Copy Link
+              </button>
+              <button
+                type="button"
+                className="dv-secondary"
+                onClick={async () => {
+                  try {
+                    if (navigator.share) await navigator.share({ url: linkSheet.url, title: linkSheet.label });
+                    else { await navigator.clipboard.writeText(linkSheet.url); notify?.('Link copied.'); }
+                  } catch { /* cancelled */ }
+                  setLinkSheet(null);
+                }}
+              >
+                <Share2 size={16} /> Share Link
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
     </div>
   );
 }

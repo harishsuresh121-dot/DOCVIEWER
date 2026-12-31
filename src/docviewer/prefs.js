@@ -13,6 +13,13 @@ export const DEFAULT_PREFS = {
   showZoomControls: true,
   syncCompareZoom: true,
   defaultZoom: 1,
+  // Storage & Downloads preferences
+  autoSaveDownloads: true,
+  createSubfolder: true,
+  preventOverwrite: true,
+  saveBatchAsZip: false,
+  openAfterConvert: true,
+  addConvertedToRecent: true,
 };
 
 const DOC_ZOOM_KEY = 'docviewer-doc-zoom';

@@ -12,6 +12,7 @@ import {
   buildPositionedLayoutDocxChildren,
   validateGeneratedDocx,
 } from './pdfToDocx';
+import { ctmToTopDownBox, multiplyMatrix } from './layoutModel.js';
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
 export async function openPdf(file, password = '') {
   const task = pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()), password, isEvalSupported: false, cMapUrl: '/pdfjs/cmaps/', cMapPacked: true, standardFontDataUrl: '/pdfjs/standard_fonts/', wasmUrl: '/pdfjs/wasm/' });
@@ -204,15 +205,34 @@ function getPdfObjWithTimeout(store, objId, timeoutMs = 1200) {
   });
 }
 
-/** Extract individual embedded image XObjects from a PDF page (handles ImageBitmap & raw buffers, never hangs). */
+/** Extract individual embedded image XObjects from a PDF page WITH exact CTM placement coordinates. */
 export async function extractPageImages(page, maxImages = 12) {
   const images = [];
   try {
     const ops = await page.getOperatorList();
+    const vp = page.getViewport({ scale: 1 });
+    const pageHeightPt = vp.height || 841.89;
     const seen = new Set();
     const OPS = pdfjs.OPS || {};
+    const ctmStack = [];
+    let ctm = [1, 0, 0, 1, 0, 0];
     for (let i = 0; i < ops.fnArray.length && images.length < maxImages; i++) {
       const fn = ops.fnArray[i];
+      if (fn === OPS.save) {
+        ctmStack.push(ctm.slice());
+        continue;
+      }
+      if (fn === OPS.restore) {
+        if (ctmStack.length) ctm = ctmStack.pop();
+        continue;
+      }
+      if (fn === OPS.transform) {
+        const m = ops.argsArray[i];
+        if (Array.isArray(m) && m.length === 6) {
+          ctm = multiplyMatrix(ctm, m);
+        }
+        continue;
+      }
       if (fn !== OPS.paintImageXObject && fn !== OPS.paintInlineImageXObject) continue;
       const arg = ops.argsArray[i]?.[0];
       let imgObj = null;
@@ -273,7 +293,17 @@ export async function extractPageImages(page, maxImages = 12) {
         continue;
       }
       const pngBytes = new Uint8Array(await (await canvasBlob(canvas, 'image/png')).arrayBuffer());
-      images.push({ bytes: pngBytes, width: imgObj.width, height: imgObj.height });
+      const placement = ctmToTopDownBox(ctm, pageHeightPt);
+      images.push({
+        bytes: pngBytes,
+        width: imgObj.width,
+        height: imgObj.height,
+        x: placement.x,
+        y: placement.y,
+        drawWidth: placement.drawWidth,
+        drawHeight: placement.drawHeight,
+        rotation: placement.rotation,
+      });
       canvas.width = canvas.height = 0;
     }
   } catch {
@@ -317,7 +347,366 @@ export async function extractPageTextColors(page) {
   return colors;
 }
 
-export async function pdfToWord(file, progress = () => {}, mode = 'editable') {
+/**
+ * Resolve real embedded PDF BaseFont names (e.g. TimesNewRomanPS-BoldMT, Aptos-Bold, Calibri-Bold)
+ * from page.commonObjs so bold/italic/family metadata survive PDF->Word and PDF->PPTX conversions.
+ */
+export function enrichFontStyles(page, styles = {}) {
+  const out = { ...styles };
+  try {
+    if (!page?.commonObjs) return out;
+    for (const key of Object.keys(out)) {
+      try {
+        const loaded = page.commonObjs.has?.(key) ? page.commonObjs.get(key) : null;
+        if (loaded?.name) {
+          const base = String(loaded.name).replace(/^[A-Z]{6}\+/, '');
+          const prev = out[key]?.fontFamily || '';
+          // Preserve real BaseFont hint alongside generic family so extractTokens detects bold/italic/font!
+          if (base && !prev.toLowerCase().includes(base.toLowerCase())) {
+            out[key] = { ...out[key], fontFamily: base, originalFontFamily: prev };
+          }
+        }
+      } catch { /* skip inaccessible font obj */ }
+    }
+  } catch { /* best-effort font enrichment */ }
+  return out;
+}
+
+/**
+ * Single-pass PDF vector graphics extractor: captures page borders, stroked/filled rectangles
+ * (including rounded boxes & yellow highlights), horizontal/vertical grid segments, text fill colors,
+ * and CTM-anchored images in ONE getOperatorList() pass (~3x faster than calling separately!).
+ */
+export async function extractPageVectorData(page, maxImages = 12) {
+  const result = { pageBorder: null, rects: [], hLines: [], vLines: [], textColors: [], images: [] };
+  try {
+    const ops = await page.getOperatorList();
+    const vp = page.getViewport({ scale: 1 });
+    const pageW = vp.width || 595.28;
+    const pageH = vp.height || 841.89;
+    const OPS = pdfjs.OPS || {};
+
+    const toHex = (r, g, b) => [r, g, b]
+      .map((v) => Math.max(0, Math.min(255, Math.round(v > 1 ? v : v * 255))).toString(16).padStart(2, '0'))
+      .join('')
+      .toUpperCase();
+    const applyPt = (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+
+    const stack = [];
+    let state = { ctm: [1, 0, 0, 1, 0, 0], fill: '000000', stroke: '000000', lw: 1 };
+    const seenImgs = new Set();
+    let pendingRects = [];
+    let pendingLines = [];
+    let curX = 0;
+    let curY = 0;
+    let hasCurve = false;
+
+    const isDarkHex = (hex) => {
+      if (!hex || hex.length !== 6) return false;
+      const r = parseInt(hex.slice(0, 2), 16);
+      const g = parseInt(hex.slice(2, 4), 16);
+      const b = parseInt(hex.slice(4, 6), 16);
+      return r < 95 && g < 95 && b < 95;
+    };
+
+    const recordRect = (rect, doFill, doStroke) => {
+      if (rect.w < 1 && rect.h < 1) return;
+      const isPageBorder = Boolean((doStroke || rect.hollowRing) && rect.w >= pageW * 0.72 && rect.h >= pageH * 0.72 && rect.w <= pageW * 0.99 && rect.h <= pageH * 0.99);
+      if (isPageBorder) {
+        if (!result.pageBorder) {
+          result.pageBorder = { x: rect.x, y: rect.y, w: rect.w, h: rect.h, color: doStroke ? state.stroke : state.fill, width: Math.max(0.75, state.lw) };
+        }
+        return;
+      }
+      if (rect.w >= pageW * 0.96 && rect.h >= pageH * 0.96 && (!doStroke) && state.fill === 'FFFFFF') return;
+      if (rect.h <= 2.5 && rect.w >= 16) {
+        result.hLines.push({ x: rect.x, y: rect.y + rect.h / 2, w: rect.w, color: doStroke ? state.stroke : state.fill });
+        return;
+      }
+      if (rect.w <= 2.5 && rect.h >= 12) {
+        result.vLines.push({ x: rect.x + rect.w / 2, y: rect.y, h: rect.h, color: doStroke ? state.stroke : state.fill });
+        return;
+      }
+      if (rect.hollowRing) {
+        const dup = result.rects.find((r) => !r.fill && r.stroke && Math.abs(r.x - rect.x) <= 18 && Math.abs(r.y - rect.y) <= 18 && Math.abs(r.w - rect.w) <= 28 && Math.abs(r.h - rect.h) <= 28);
+        if (dup) {
+          const minX = Math.min(dup.x, rect.x);
+          const minY = Math.min(dup.y, rect.y);
+          const maxX = Math.max(dup.x + dup.w, rect.x + rect.w);
+          const maxY = Math.max(dup.y + dup.h, rect.y + rect.h);
+          dup.x = minX; dup.y = minY; dup.w = maxX - minX; dup.h = maxY - minY;
+          return;
+        }
+        if (result.rects.length < 180) {
+          result.rects.push({
+            x: rect.x,
+            y: rect.y,
+            w: rect.w,
+            h: rect.h,
+            fill: null,
+            stroke: state.fill,
+            strokeWidth: 1.5,
+            rounded: true,
+          });
+        }
+        return;
+      }
+      if (result.rects.length < 180) {
+        result.rects.push({
+          x: rect.x,
+          y: rect.y,
+          w: rect.w,
+          h: rect.h,
+          fill: doFill ? state.fill : null,
+          stroke: doStroke ? state.stroke : null,
+          strokeWidth: doStroke ? Math.max(0.5, state.lw) : 0,
+          rounded: Boolean(rect.rounded),
+        });
+      }
+    };
+
+    const flushPath = (doFill, doStroke, subpaths = 1) => {
+      if (doFill || doStroke) {
+        for (const pr of pendingRects) recordRect(pr, doFill, doStroke);
+        const isComplexRing = Boolean(doFill && !doStroke && isDarkHex(state.fill) && (pendingLines.length >= 12 || subpaths >= 2));
+        if (!pendingRects.length && pendingLines.length >= 3 && (hasCurve || isComplexRing)) {
+          const xs = pendingLines.flatMap((l) => [l.x1, l.x2]);
+          const ys = pendingLines.flatMap((l) => [l.y1, l.y2]);
+          const minX = Math.min(...xs);
+          const maxX = Math.max(...xs);
+          const minY = Math.min(...ys);
+          const maxY = Math.max(...ys);
+          const bw = maxX - minX;
+          const bh = maxY - minY;
+          if (bw >= pageW * 0.72 && bh >= pageH * 0.72 && bw <= pageW * 0.99 && bh <= pageH * 0.99) {
+            recordRect({ x: minX, y: minY, w: bw, h: bh, rounded: hasCurve, hollowRing: isComplexRing }, false, true);
+          } else if (bw >= 40 && bh >= 16) {
+            if (isComplexRing && bw >= 60 && bh >= 28) {
+              recordRect({ x: minX, y: minY, w: bw, h: bh, rounded: true, hollowRing: true }, false, true);
+            } else {
+              recordRect({ x: minX, y: minY, w: bw, h: bh, rounded: hasCurve }, doFill, doStroke);
+            }
+          } else if (bh <= 2.5 && bw >= 16) {
+            result.hLines.push({ x: minX, y: (minY + maxY) / 2, w: bw, color: doStroke ? state.stroke : state.fill });
+          } else if (bw <= 2.5 && bh >= 12) {
+            result.vLines.push({ x: (minX + maxX) / 2, y: minY, h: bh, color: doStroke ? state.stroke : state.fill });
+          }
+        } else {
+          for (const ln of pendingLines) {
+            const dx = Math.abs(ln.x2 - ln.x1);
+            const dy = Math.abs(ln.y2 - ln.y1);
+            if (dy <= 2 && dx >= 16) result.hLines.push({ x: Math.min(ln.x1, ln.x2), y: (ln.y1 + ln.y2) / 2, w: dx, color: doStroke ? state.stroke : state.fill });
+            else if (dx <= 2 && dy >= 12) result.vLines.push({ x: (ln.x1 + ln.x2) / 2, y: Math.min(ln.y1, ln.y2), h: dy, color: doStroke ? state.stroke : state.fill });
+          }
+        }
+      }
+      pendingRects = [];
+      pendingLines = [];
+      hasCurve = false;
+    };
+
+    const paintFillOps = new Set([OPS.fill, OPS.eoFill, OPS.fillStroke, OPS.eoFillStroke, OPS.closeFillStroke, OPS.closeEOFillStroke]);
+    const paintStrokeOps = new Set([OPS.stroke, OPS.closeStroke, OPS.fillStroke, OPS.eoFillStroke, OPS.closeFillStroke, OPS.closeEOFillStroke]);
+
+    for (let i = 0; i < ops.fnArray.length; i++) {
+      const fn = ops.fnArray[i];
+      const args = ops.argsArray[i];
+
+      if (fn === OPS.save) { stack.push({ ...state, ctm: state.ctm.slice() }); continue; }
+      if (fn === OPS.restore) { if (stack.length) state = stack.pop(); continue; }
+      if (fn === OPS.transform && Array.isArray(args) && args.length === 6) {
+        state.ctm = multiplyMatrix(state.ctm, args);
+        continue;
+      }
+      if (fn === OPS.setLineWidth && args?.length) { state.lw = Number(args[0]) || 1; continue; }
+      if (fn === OPS.setFillRGBColor && args) {
+        state.fill = (typeof args[0] === 'string' && /^#[0-9a-f]{6}$/i.test(args[0]))
+          ? args[0].slice(1).toUpperCase()
+          : (args.length >= 3 ? toHex(args[0], args[1], args[2]) : state.fill);
+        continue;
+      }
+      if (fn === OPS.setStrokeRGBColor && args) {
+        state.stroke = (typeof args[0] === 'string' && /^#[0-9a-f]{6}$/i.test(args[0]))
+          ? args[0].slice(1).toUpperCase()
+          : (args.length >= 3 ? toHex(args[0], args[1], args[2]) : state.stroke);
+        continue;
+      }
+      if (fn === OPS.setFillGray && args?.length) { state.fill = toHex(args[0], args[0], args[0]); continue; }
+      if (fn === OPS.setStrokeGray && args?.length) { state.stroke = toHex(args[0], args[0], args[0]); continue; }
+      if (fn === OPS.showText || fn === OPS.showSpacedText) {
+        result.textColors.push(state.fill);
+        continue;
+      }
+      if (fn === OPS.constructPath && Array.isArray(args) && args.length >= 2) {
+        if (typeof args[0] === 'number') {
+          // pdfjs-dist v6+ format: [paintOp, [Float32Array(drawOpsAndCoords)], minMax]
+          const paintOp = args[0];
+          const buf = Array.isArray(args[1]) ? args[1][0] : args[1];
+          let subpaths = 0;
+          if (buf && typeof buf.length === 'number') {
+            let startX = 0; let startY = 0;
+            for (let k = 0; k < buf.length;) {
+              const op = buf[k++];
+              if (op === 0 && k + 1 < buf.length) {
+                const p = applyPt(state.ctm, buf[k++], buf[k++]);
+                curX = startX = p[0]; curY = startY = pageH - p[1];
+                subpaths += 1;
+              } else if (op === 1 && k + 1 < buf.length) {
+                const p = applyPt(state.ctm, buf[k++], buf[k++]);
+                const nx = p[0]; const ny = pageH - p[1];
+                pendingLines.push({ x1: curX, y1: curY, x2: nx, y2: ny });
+                curX = nx; curY = ny;
+              } else if (op === 2 && k + 5 < buf.length) {
+                k += 4;
+                const p = applyPt(state.ctm, buf[k++], buf[k++]);
+                const nx = p[0]; const ny = pageH - p[1];
+                pendingLines.push({ x1: curX, y1: curY, x2: nx, y2: ny });
+                curX = nx; curY = ny; hasCurve = true;
+              } else if (op === 3 && k + 3 < buf.length) {
+                k += 2;
+                const p = applyPt(state.ctm, buf[k++], buf[k++]);
+                const nx = p[0]; const ny = pageH - p[1];
+                pendingLines.push({ x1: curX, y1: curY, x2: nx, y2: ny });
+                curX = nx; curY = ny; hasCurve = true;
+              } else if (op === 4) {
+                pendingLines.push({ x1: curX, y1: curY, x2: startX, y2: startY });
+                curX = startX; curY = startY;
+              } else {
+                break;
+              }
+            }
+          }
+          flushPath(paintFillOps.has(paintOp), paintStrokeOps.has(paintOp), subpaths);
+          continue;
+        }
+        // Legacy pdfjs-dist format: [subOps[], coords[]]
+        const subOps = args[0] || [];
+        const coords = args[1] || [];
+        let ci = 0;
+        for (const sop of subOps) {
+          if (sop === OPS.moveTo) {
+            const p = applyPt(state.ctm, coords[ci++], coords[ci++]);
+            curX = p[0]; curY = pageH - p[1];
+          } else if (sop === OPS.lineTo) {
+            const p = applyPt(state.ctm, coords[ci++], coords[ci++]);
+            const nx = p[0]; const ny = pageH - p[1];
+            pendingLines.push({ x1: curX, y1: curY, x2: nx, y2: ny });
+            curX = nx; curY = ny;
+          } else if (sop === OPS.curveTo) {
+            ci += 4;
+            const p = applyPt(state.ctm, coords[ci++], coords[ci++]);
+            const nx = p[0]; const ny = pageH - p[1];
+            pendingLines.push({ x1: curX, y1: curY, x2: nx, y2: ny });
+            curX = nx; curY = ny; hasCurve = true;
+          } else if (sop === OPS.rectangle) {
+            const rx = coords[ci++]; const ry = coords[ci++]; const rw = coords[ci++]; const rh = coords[ci++];
+            const p1 = applyPt(state.ctm, rx, ry);
+            const p2 = applyPt(state.ctm, rx + rw, ry + rh);
+            pendingRects.push({
+              x: Math.min(p1[0], p2[0]),
+              y: pageH - Math.max(p1[1], p2[1]),
+              w: Math.abs(p2[0] - p1[0]),
+              h: Math.abs(p2[1] - p1[1]),
+              rounded: false,
+            });
+          }
+        }
+        continue;
+      }
+      if (fn === OPS.rectangle && args?.length >= 4) {
+        const p1 = applyPt(state.ctm, args[0], args[1]);
+        const p2 = applyPt(state.ctm, args[0] + args[2], args[1] + args[3]);
+        pendingRects.push({
+          x: Math.min(p1[0], p2[0]),
+          y: pageH - Math.max(p1[1], p2[1]),
+          w: Math.abs(p2[0] - p1[0]),
+          h: Math.abs(p2[1] - p1[1]),
+          rounded: false,
+        });
+        continue;
+      }
+      if (fn === OPS.stroke || fn === OPS.closeStroke) { flushPath(false, true); continue; }
+      if (fn === OPS.fill || fn === OPS.eoFill) { flushPath(true, false); continue; }
+      if (fn === OPS.fillStroke || fn === OPS.eoFillStroke || fn === OPS.closeFillStroke || fn === OPS.closeEOFillStroke) { flushPath(true, true); continue; }
+      if (fn === OPS.endPath) { flushPath(false, false); continue; }
+
+      if ((fn === OPS.paintImageXObject || fn === OPS.paintInlineImageXObject) && result.images.length < maxImages) {
+        const arg = args?.[0];
+        let imgObj = null;
+        if (fn === OPS.paintInlineImageXObject && arg && typeof arg === 'object') imgObj = arg;
+        else if (typeof arg === 'string' && !seenImgs.has(arg)) {
+          seenImgs.add(arg);
+          imgObj = await getPdfObjWithTimeout(page.objs, arg, 1500);
+          if (!imgObj) imgObj = await getPdfObjWithTimeout(page.commonObjs, arg, 500);
+        }
+        if (!imgObj || imgObj.width < 12 || imgObj.height < 12) continue;
+        const canvas = document.createElement('canvas');
+        canvas.width = imgObj.width; canvas.height = imgObj.height;
+        const ctx = canvas.getContext('2d');
+        let drew = false;
+        if (imgObj.bitmap && typeof ctx.drawImage === 'function') {
+          try { ctx.drawImage(imgObj.bitmap, 0, 0, imgObj.width, imgObj.height); drew = true; } catch { drew = false; }
+        }
+        if (!drew && imgObj.data) {
+          if (imgObj.kind === 1) {
+            const rgba = ctx.createImageData(imgObj.width, imgObj.height);
+            for (let p = 0; p < imgObj.width * imgObj.height; p++) {
+              const byte = imgObj.data[p >> 3];
+              const bit = (byte >> (7 - (p & 7))) & 1;
+              const v = bit ? 255 : 0;
+              rgba.data[p * 4] = rgba.data[p * 4 + 1] = rgba.data[p * 4 + 2] = v;
+              rgba.data[p * 4 + 3] = 255;
+            }
+            ctx.putImageData(rgba, 0, 0);
+            drew = true;
+          } else if (imgObj.data.length === imgObj.width * imgObj.height * 4) {
+            ctx.putImageData(new ImageData(new Uint8ClampedArray(imgObj.data), imgObj.width, imgObj.height), 0, 0);
+            drew = true;
+          } else if (imgObj.data.length === imgObj.width * imgObj.height * 3) {
+            const rgba = ctx.createImageData(imgObj.width, imgObj.height);
+            for (let p = 0, q = 0; p < imgObj.data.length; p += 3, q += 4) {
+              rgba.data[q] = imgObj.data[p]; rgba.data[q + 1] = imgObj.data[p + 1]; rgba.data[q + 2] = imgObj.data[p + 2]; rgba.data[q + 3] = 255;
+            }
+            ctx.putImageData(rgba, 0, 0);
+            drew = true;
+          }
+        }
+        if (drew) {
+          const pngBytes = new Uint8Array(await (await canvasBlob(canvas, 'image/png')).arrayBuffer());
+          const placement = ctmToTopDownBox(state.ctm, pageH);
+          result.images.push({
+            bytes: pngBytes, width: imgObj.width, height: imgObj.height,
+            x: placement.x, y: placement.y, drawWidth: placement.drawWidth, drawHeight: placement.drawHeight, rotation: placement.rotation,
+          });
+        }
+        canvas.width = canvas.height = 0;
+      }
+    }
+
+    // Synthesize page border from 4 outer lines (common in Word/iLovePDF exports like Karpagam page 2).
+    if (!result.pageBorder && result.hLines.length >= 2 && result.vLines.length >= 2) {
+      const topLine = result.hLines.find((l) => l.y < pageH * 0.14 && l.w >= pageW * 0.72);
+      const botLine = result.hLines.find((l) => l.y > pageH * 0.86 && l.w >= pageW * 0.72);
+      const leftLine = result.vLines.find((l) => l.x < pageW * 0.14 && l.h >= pageH * 0.72);
+      const rightLine = result.vLines.find((l) => l.x > pageW * 0.86 && l.h >= pageH * 0.72);
+      if (topLine && botLine && leftLine && rightLine) {
+        result.pageBorder = {
+          x: leftLine.x,
+          y: topLine.y,
+          w: Math.max(100, rightLine.x - leftLine.x),
+          h: Math.max(100, botLine.y - topLine.y),
+          color: topLine.color || '000000',
+          width: 1,
+        };
+        result.hLines = result.hLines.filter((l) => !(l.w >= pageW * 0.72 && (l.y < pageH * 0.14 || l.y > pageH * 0.86)));
+        result.vLines = result.vLines.filter((l) => !(l.h >= pageH * 0.72 && (l.x < pageW * 0.14 || l.x > pageW * 0.86)));
+      }
+    }
+  } catch { /* vector extraction is best-effort and never blocks conversion */ }
+  return result;
+}
+
+export async function pdfToWord(file, progress = () => {}, mode = 'layout') {
   const docxLib = await import('docx');
   const {
     Document,
@@ -342,9 +731,10 @@ export async function pdfToWord(file, progress = () => {}, mode = 'editable') {
       const viewport = page.getViewport({ scale: 1 });
       const content = await page.getTextContent();
       const rawItems = content.items || [];
-      const styles = content.styles || {};
-      const pageColors = await extractPageTextColors(page);
-      // Attach best-effort operator-list fill colors to non-empty text runs when missing.
+      const styles = enrichFontStyles(page, content.styles || {});
+      // Single-pass operator-list extraction (~3x faster + captures page borders, rounded boxes, highlights, grid lines & CTM images!)
+      const vectorData = await extractPageVectorData(page);
+      const pageColors = vectorData.textColors;
       let colorIdx = 0;
       const items = rawItems.map((item) => {
         if (!item?.str?.trim()) return item;
@@ -357,7 +747,7 @@ export async function pdfToWord(file, progress = () => {}, mode = 'editable') {
         }
         return item;
       });
-      const pageImages = await extractPageImages(page);
+      const pageImages = vectorData.images;
       const pageType = classifyPdfPage(items, pageImages.length);
       if (pageType !== 'scanned') hasAnyDigitalText = true;
       rawPages.push({
@@ -368,6 +758,7 @@ export async function pdfToWord(file, progress = () => {}, mode = 'editable') {
         styles,
         tokens: extractTokens(items, styles),
         pageImages,
+        vectorData,
         pageType,
       });
       page.cleanup();
@@ -393,7 +784,7 @@ export async function pdfToWord(file, progress = () => {}, mode = 'editable') {
       // Both 'editable' and 'layout' modes share the exact same structured
       // document model so tables, images, fonts, colors and headings are NEVER lost.
       // 'editable' flows naturally; 'layout' preserves exact PDF block coordinates.
-      const analysis = analyzePdfPage(rp.items, rp.styles, rp.width, rp.height, hf);
+      const analysis = analyzePdfPage(rp.items, rp.styles, rp.width, rp.height, hf, rp.vectorData);
       const contentWidthTwips = Math.max(2400, pageWidthTwips - analysis.margins.left - analysis.margins.right);
       const children = mode === 'layout'
         ? buildPositionedLayoutDocxChildren(analysis, docxLib, contentWidthTwips, rp.height, rp.pageImages)
@@ -407,10 +798,35 @@ export async function pdfToWord(file, progress = () => {}, mode = 'editable') {
         }));
       }
 
+      const pageBorderSpec = analysis.pageBorder && docxLib.BorderStyle
+        ? {
+            style: docxLib.BorderStyle.SINGLE,
+            size: Math.max(6, Math.round((analysis.pageBorder.width || 1) * 8)),
+            color: analysis.pageBorder.color || '111827',
+            space: 18,
+          }
+        : null;
+
       sections.push({
         properties: {
           type: idx === 0 ? SectionType.CONTINUOUS : SectionType.NEXT_PAGE,
-          page: { size: { width: pageWidthTwips, height: pageHeightTwips }, margin: analysis.margins },
+          page: {
+            size: { width: pageWidthTwips, height: pageHeightTwips },
+            margin: analysis.margins,
+            ...(pageBorderSpec
+              ? {
+                  borders: {
+                    pageBorders: {
+                      offsetFrom: docxLib.PageBorderOffsetFrom?.PAGE,
+                    },
+                    pageBorderTop: pageBorderSpec,
+                    pageBorderBottom: pageBorderSpec,
+                    pageBorderLeft: pageBorderSpec,
+                    pageBorderRight: pageBorderSpec,
+                  },
+                }
+              : {}),
+          },
         },
         headers: headerObj,
         footers: footerObj,

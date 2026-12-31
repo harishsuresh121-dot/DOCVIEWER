@@ -158,11 +158,17 @@ try {
     await sleep(100);
   };
   const closeTop = async () => {
-    await ev(`(() => {
-      const btn = document.querySelector('.dv-workbench header button') || document.querySelector('.dv-viewer-header button[aria-label="Close preview"]') || document.querySelector('.dv-sheet header button, .dv-sheet button[aria-label="Close"]');
-      if (btn) btn.click();
-    })()`);
-    await sleep(120);
+    for (let k = 0; k < 4; k++) {
+      await ev(`(() => {
+        const viewerBtn = document.querySelector('.dv-viewer-head button[aria-label*="Close" i], .dv-viewer-header button[aria-label*="Close" i], .dv-viewer-head button, .dv-viewer-header button');
+        if (viewerBtn) { viewerBtn.click(); return; }
+        const btn = document.querySelector('.dv-workbench header button') || document.querySelector('.dv-sheet header button, .dv-sheet button[aria-label="Close"]');
+        if (btn) btn.click();
+      })()`);
+      await sleep(120);
+      const clear = await ev(`!document.querySelector('.dv-viewer-head') && !document.querySelector('.dv-workbench') && !document.querySelector('.dv-sheet')`);
+      if (clear) break;
+    }
   };
 
   await send('Page.enable');
@@ -397,7 +403,7 @@ try {
   for (const [fname, sel] of [
     ['sample.docx', '.dv-office-frame'],
     ['sample.pptx', '.pptx-preview-slide-wrapper'],
-    ['sample.xlsx', '.dv-sheet-preview table'],
+    ['sample.xlsx', '.dv-xlsx-viewer table'],
     ['sample.html', 'iframe.dv-doc-preview'],
     ['sample.png', '.dv-viewer img'],
   ]) {

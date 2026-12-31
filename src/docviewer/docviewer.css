@@ -2938,18 +2938,17 @@ a {
 /* Office previews and document host */
 
 .dv-docx-host {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 auto;
+  min-height: 100%;
   width: 100%;
   display: flex;
+  flex-direction: column;
   background: #e8e9ec;
 }
 
 .dv-office-frame {
-  flex: 1;
   width: 100%;
-  height: 100%;
-  min-height: 320px;
+  min-height: 100%;
   border: 0;
   display: block;
   background: #e8e9ec;
@@ -6673,4 +6672,508 @@ a {
   .dv-ocr-export-row {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* ---------- Full-Height Viewers & Virtualized Spreadsheet ---------- */
+
+.dv-viewer {
+  height: 100dvh;
+  max-height: 100dvh;
+}
+
+.dv-viewer-body {
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.dv-html-full {
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100% !important;
+  max-width: none !important;
+  height: 100% !important;
+  margin: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: #ffffff;
+}
+
+.dv-image-stage {
+  flex: 1 1 auto;
+  min-height: 100%;
+  width: 100%;
+  display: grid;
+  place-items: center;
+  padding: 12px;
+}
+
+.dv-text-preview {
+  flex: 1 1 auto;
+  min-height: 100%;
+  width: 100%;
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding: 18px 16px 32px;
+}
+
+.dv-xlsx-viewer {
+  flex: 1 1 auto;
+  min-height: 100%;
+  min-width: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  background: #ffffff;
+  color: #181a1f;
+}
+
+.dv-sheet-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 8px 10px;
+  overflow-x: auto;
+  background: #f2f3f6;
+  border-bottom: 1px solid #dfe2e8;
+  flex-shrink: 0;
+}
+
+.dv-sheet-tabs button {
+  padding: 7px 14px;
+  min-height: 36px;
+  border-radius: 8px;
+  border: 1px solid #d4d8df;
+  background: #ffffff;
+  color: #2c303a;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dv-sheet-tabs button.selected {
+  background: #ff6500;
+  border-color: #ff6500;
+  color: #ffffff;
+}
+
+.dv-formula-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #f8f9fb;
+  border-bottom: 1px solid #dfe2e8;
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+
+.dv-cell-ref {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: #1b1c21;
+  color: #ffbf91;
+  font-weight: 700;
+  font-family: monospace;
+  flex-shrink: 0;
+}
+
+.dv-cell-val {
+  flex: 1;
+  min-width: 0;
+  color: #181a1f;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 72px;
+  overflow-y: auto;
+}
+
+.dv-formula-bar button {
+  width: 32px;
+  height: 32px;
+  border-radius: 7px;
+  background: #e9ecf1;
+  color: #181a1f;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.dv-sheet-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  overflow: auto;
+  padding: 0 0 24px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.dv-sheet-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  color: #4b5160;
+  background: #f7f8fa;
+  border-bottom: 1px solid #e3e6ec;
+}
+
+.dv-xlsx-table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: max-content;
+  min-width: 100%;
+  background: #ffffff;
+  color: #17181c;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.dv-xlsx-table th,
+.dv-xlsx-table td {
+  border-right: 1px solid #dcdfe6;
+  border-bottom: 1px solid #dcdfe6;
+  padding: 7px 10px;
+  vertical-align: top;
+  text-align: left;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.dv-xlsx-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #eef0f4;
+  color: #3a404d;
+  font-size: 11.5px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.dv-xlsx-table .dv-row-num {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  min-width: 44px;
+  max-width: 58px;
+  background: #f3f4f7;
+  color: #5b6270;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: center;
+  user-select: none;
+}
+
+.dv-xlsx-table thead th.dv-row-num {
+  z-index: 3;
+}
+
+.dv-xlsx-table td.is-selected {
+  outline: 2px solid #ff6500;
+  outline-offset: -2px;
+  background: rgba(255, 101, 0, 0.08);
+}
+
+.dv-sheet-more {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 14px 12px;
+  justify-content: center;
+  background: #f7f8fa;
+  border-top: 1px solid #e3e6ec;
+}
+
+.dv-sheet-more .dv-secondary {
+  color: #17181c;
+  background: #ffffff;
+  border: 1px solid #cfd4de;
+  padding: 10px 16px;
+  border-radius: 10px;
+  min-height: 44px;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.dv-save-status {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(50, 213, 131, 0.12);
+  border: 1px solid rgba(50, 213, 131, 0.35);
+  color: var(--text);
+  font-size: 13px;
+  margin-bottom: 12px;
+}
+
+.dv-save-status strong {
+  color: #32d583;
+}
+
+.dv-save-status.warn {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.dv-save-status.warn strong {
+  color: #f59e0b;
+}
+
+.dv-save-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0 14px;
+}
+
+.dv-save-actions button {
+  flex: 1 1 110px;
+  min-height: 44px;
+}
+
+/* ---------- Interactive Hyperlink Overlays ---------- */
+
+.dv-pdf-page-wrap {
+  margin: 0 auto 14px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+
+.dv-pdf-link-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.dv-pdf-link {
+  position: absolute;
+  pointer-events: auto;
+  display: block;
+  border-radius: 3px;
+  background: transparent;
+  transition: background 120ms ease;
+}
+
+.dv-pdf-link:hover,
+.dv-pdf-link:active,
+.dv-pdf-link:focus-visible {
+  background: rgba(37, 99, 235, 0.16);
+  outline: 1px solid rgba(37, 99, 235, 0.55);
+}
+
+.dv-auto-link,
+.dv-cell-link {
+  color: #2563eb;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+[data-dv-theme='dark'] .dv-text-preview .dv-auto-link {
+  color: #60a5fa;
+}
+
+.dv-cell-link {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  text-align: left;
+  word-break: break-word;
+}
+
+.dv-cell-link:active {
+  opacity: 0.7;
+}
+
+/* ---------- Enhanced Folder Management ---------- */
+
+.dv-folder-breadcrumbs {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 4px;
+  overflow-x: auto;
+  padding: 4px 0 8px;
+  scrollbar-width: none;
+}
+
+.dv-folder-breadcrumbs::-webkit-scrollbar {
+  display: none;
+}
+
+.dv-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dv-crumb:hover,
+.dv-crumb:active {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.dv-crumb.is-current {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.dv-crumb-sep {
+  color: var(--muted-2);
+  flex-shrink: 0;
+}
+
+.dv-folder-icon.is-colored {
+  background: color-mix(in srgb, var(--folder-color, #ff6500) 16%, var(--surface-2));
+  color: var(--folder-color, #ff6500);
+}
+
+.dv-folder-title-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.dv-folder-pin-badge {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.dv-folder-colors {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0 6px;
+}
+
+.dv-folder-swatch {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: var(--swatch, #ff6500);
+  border: 2px solid transparent;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.dv-folder-swatch.active {
+  border-color: var(--text);
+  transform: scale(1.12);
+}
+
+.dv-folder-fab {
+  position: fixed;
+  right: max(18px, calc(50% - 262px));
+  bottom: calc(88px + env(safe-area-inset-bottom, 0px));
+  z-index: 35;
+  width: 54px;
+  height: 54px;
+  border-radius: 18px;
+  display: grid;
+  place-items: center;
+  background: var(--grad);
+  color: #fff;
+  box-shadow: 0 10px 24px rgba(255, 90, 47, 0.36);
+}
+
+.dv-folder-fab:active {
+  transform: scale(0.95);
+}
+
+.dv-existing-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 300px;
+  overflow-y: auto;
+  margin: 8px 0 12px;
+}
+
+.dv-existing-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  text-align: start;
+  width: 100%;
+}
+
+.dv-existing-item.is-checked {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.dv-existing-item strong {
+  display: block;
+  font-size: 13.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dv-existing-item small {
+  display: block;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.dv-delete-choice-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.dv-folder-action-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dv-folder-action-btn {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 46px;
+  padding: 0 12px;
+  border-radius: 12px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  text-align: start;
+}
+
+.dv-folder-action-btn:hover,
+.dv-folder-action-btn:active {
+  background: var(--surface-2);
+}
+
+.dv-folder-action-btn.danger {
+  color: #ff5c66;
 }

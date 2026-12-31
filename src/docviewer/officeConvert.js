@@ -1,5 +1,6 @@
 import { PDFDocument } from 'pdf-lib';
 import JSZip from 'jszip';
+import { safeParseXml, sanitizeZipInPlace } from './xmlSanitize.js';
 import { pdfBlob, validateMagicBytes } from './pdfOperations';
 import { applyWordLayout, extractDocxPageSpecs } from './wordLayout';
 import { planDocPages } from './docPagination';
@@ -255,16 +256,26 @@ async function legacyDocToPdf(file, progress) {
 export async function officeToPdf(file, progress = () => {}, options = {}) {
   if (/\.doc$/i.test(file.name)) return legacyDocToPdf(file, progress);
   if (/\.ppt$/i.test(file.name)) return legacyPptToPdf(file, progress);
-  const data = await file.arrayBuffer();
+  const rawData = await file.arrayBuffer();
   const isPptx = /\.pptx$/i.test(file.name);
-  validateMagicBytes(new Uint8Array(data), isPptx ? 'pptx' : 'docx');
+  validateMagicBytes(new Uint8Array(rawData), isPptx ? 'pptx' : 'docx');
+
+  // Parse the OOXML archive ONCE and reuse it across sanitization, font analysis,
+  // vector conversion, and fallback rendering (eliminating 3 redundant ZIP parses).
+  const sharedZip = await JSZip.loadAsync(rawData).catch(() => null);
+  let data = rawData;
+  if (sharedZip) {
+    const { dirty } = await sanitizeZipInPlace(sharedZip).catch(() => ({ dirty: false }));
+    if (dirty) {
+      data = await sharedZip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE' }).catch(() => rawData);
+    }
+  }
 
   const fontMode = options.fontMode || getPref('fontMode') || 'compatible';
   const fontLoader = options.fontLoader || null;
 
   // Enforce Exact Font Mode at the conversion engine level (protects Batch Convert too).
-  const preZip = await JSZip.loadAsync(data).catch(() => null);
-  const preFontReport = preZip ? await analyzeOfficeFonts(file, preZip).catch(() => null) : null;
+  const preFontReport = sharedZip ? await analyzeOfficeFonts(file, sharedZip).catch(() => null) : null;
   if (fontMode === 'exact' && preFontReport?.missing?.length > 0) {
     const details = (preFontReport.substitutions || []).map((s) => `${s.from} → ${s.to}`).join(', ');
     const err = new Error(`Exact Font Mode paused: missing font(s) (${details || preFontReport.missing.join(', ')}). Import missing fonts or switch to Compatible Font Mode.`);
@@ -278,8 +289,8 @@ export async function officeToPdf(file, progress = () => {}, options = {}) {
   // Tamil/currency vector runs, and individual images.
   try {
     const vectorResult = isPptx
-      ? await convertPptxToVectorPdf(data, progress, { fontMode, fontLoader })
-      : await convertDocxToVectorPdf(data, progress, { fontMode, fontLoader });
+      ? await convertPptxToVectorPdf(data, progress, { fontMode, fontLoader, preloadedZip: sharedZip })
+      : await convertDocxToVectorPdf(data, progress, { fontMode, fontLoader, preloadedZip: sharedZip });
     if (vectorResult?.blob && vectorResult.stats?.textCount > 0) {
       vectorResult.blob.__fontReport = vectorResult.fontReport;
       return vectorResult.blob;
@@ -342,7 +353,7 @@ export async function officeToPdf(file, progress = () => {}, options = {}) {
   try {
     if (/\.pptx$/i.test(file.name)) {
       const xml = await zip.file('ppt/presentation.xml')?.async('string');
-      const parsed = new DOMParser().parseFromString(xml || '', 'application/xml');
+      const parsed = safeParseXml(xml || '');
       const size = parsed.getElementsByTagNameNS('*', 'sldSz')[0];
       const width = Number(size?.getAttribute('cx') || 9144000) / 12700;
       const height = Number(size?.getAttribute('cy') || 5143500) / 12700;

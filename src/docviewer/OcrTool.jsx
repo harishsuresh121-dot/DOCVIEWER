@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Camera,
   Check,
   Copy,
   Download,
@@ -16,10 +15,10 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import CameraScanner from './CameraScanner';
 import { recognizeImageOffline, SUPPORTED_OCR_LANGS, computeOcrResize } from './offlineOcr';
 import { textToPdf } from './pdfTools';
 import { formatSize, saveBlob } from './store';
+import { saveConvertedFile } from './fileSaveService';
 import { baseName } from './pdfOperations';
 
 const ACCEPTED_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/bmp'];
@@ -73,12 +72,10 @@ export default function OcrTool({ library = [], onSave, onClose }) {
   const [error, setError] = useState('');
   const [copied, setCopied] = useState(false);
   const [savedMsg, setSavedMsg] = useState('');
-  const [cameraOpen, setCameraOpen] = useState(false);
   const [showLib, setShowLib] = useState(false);
   const [dragging, setDragging] = useState(false);
 
   const fileInputRef = useRef(null);
-  const captureInputRef = useRef(null);
   const textareaRef = useRef(null);
   const runTokenRef = useRef(0);
 
@@ -170,17 +167,6 @@ export default function OcrTool({ library = [], onSave, onClose }) {
     if (file) acceptFile(file);
   };
 
-  const handleCameraCapture = useCallback((file) => {
-    setCameraOpen(false);
-    acceptFile(file, { autoExtract: true });
-  }, [acceptFile]);
-
-  const handleCaptureFallback = (event) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (file) acceptFile(file, { autoExtract: true });
-  };
-
   const handleDrop = (event) => {
     event.preventDefault();
     setDragging(false);
@@ -224,11 +210,9 @@ export default function OcrTool({ library = [], onSave, onClose }) {
       const blob = new Blob([editedText], { type: 'text/plain;charset=utf-8' });
       if (onSave) {
         await onSave({ name, blob });
-        setSavedMsg(`Saved "${name}" to My Files.`);
-      } else {
-        saveBlob(blob, name);
-        setSavedMsg(`Downloaded "${name}".`);
       }
+      const saveRes = await saveConvertedFile(blob, name).catch(() => null);
+      setSavedMsg(saveRes ? `${saveRes.statusLabel} (${saveRes.fileName}).` : `Saved "${name}" to My Files.`);
     } catch (err) {
       setError(err?.message || 'Could not save text file.');
     }
@@ -252,11 +236,9 @@ export default function OcrTool({ library = [], onSave, onClose }) {
       const name = `${outputStem}.pdf`;
       if (onSave) {
         await onSave({ name, blob });
-        setSavedMsg(`Saved searchable PDF "${name}" to My Files.`);
-      } else {
-        saveBlob(blob, name);
-        setSavedMsg(`Downloaded "${name}".`);
       }
+      const saveRes = await saveConvertedFile(blob, name).catch(() => null);
+      setSavedMsg(saveRes ? `${saveRes.statusLabel} (${saveRes.fileName}).` : `Saved searchable PDF "${name}" to My Files.`);
     } catch (err) {
       setError(err?.message || 'Could not create searchable PDF.');
     } finally {
@@ -282,14 +264,6 @@ export default function OcrTool({ library = [], onSave, onClose }) {
       ? record.blob
       : new File([record.blob || record.data || ''], record.name || 'image.png', { type: record.mime || 'image/png' });
     acceptFile(file);
-  };
-
-  const openCamera = () => {
-    if (navigator.mediaDevices?.getUserMedia) {
-      setCameraOpen(true);
-    } else {
-      captureInputRef.current?.click();
-    }
   };
 
   const progressPct = progress.total > 0 ? Math.min(100, Math.round((progress.step / progress.total) * 100)) : 0;
@@ -326,14 +300,6 @@ export default function OcrTool({ library = [], onSave, onClose }) {
           data-testid="ocr-file-input"
           onChange={handleFileChange}
         />
-        <input
-          ref={captureInputRef}
-          type="file"
-          accept="image/*"
-          capture="environment"
-          className="dv-sr-only"
-          onChange={handleCaptureFallback}
-        />
 
         {!sourceFile && (
           <div className="dv-work-hero">
@@ -341,7 +307,7 @@ export default function OcrTool({ library = [], onSave, onClose }) {
               <ScanText size={32} strokeWidth={1.8} />
             </span>
             <h2>Extract text from any image</h2>
-            <p>Take a photo or choose an image to recognize, select, copy, and export editable text entirely on this device.</p>
+            <p>Upload an image or pick one from My Files to recognize, select, copy, and export editable text entirely on this device.</p>
 
             <label className="dv-field dv-ocr-lang-picker">
               OCR Language
@@ -355,13 +321,9 @@ export default function OcrTool({ library = [], onSave, onClose }) {
             </label>
 
             <div className="dv-work-row">
-              <button type="button" className="dv-primary" onClick={openCamera}>
-                <Camera size={18} />
-                Take Photo
-              </button>
-              <button type="button" className="dv-secondary" onClick={() => fileInputRef.current?.click()}>
+              <button type="button" className="dv-primary" onClick={() => fileInputRef.current?.click()}>
                 <Upload size={18} />
-                Choose Image
+                Upload Image
               </button>
               <button type="button" className="dv-secondary" onClick={() => setShowLib((v) => !v)}>
                 <FolderOpen size={18} />
@@ -407,9 +369,6 @@ export default function OcrTool({ library = [], onSave, onClose }) {
                 <strong>{sourceFile.name}</strong>
                 <span>{formatSize(sourceFile.size)}</span>
                 <div className="dv-ocr-source-actions">
-                  <button type="button" onClick={openCamera} title="Take another photo">
-                    <Camera size={15} /> Retake
-                  </button>
                   <button type="button" onClick={() => fileInputRef.current?.click()} title="Choose another image">
                     <Upload size={15} /> Replace
                   </button>
@@ -517,13 +476,6 @@ export default function OcrTool({ library = [], onSave, onClose }) {
           </div>
         )}
       </main>
-
-      {cameraOpen && (
-        <CameraScanner
-          onCapture={handleCameraCapture}
-          onClose={() => setCameraOpen(false)}
-        />
-      )}
     </div>
   );
 }

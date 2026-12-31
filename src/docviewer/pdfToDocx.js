@@ -258,7 +258,7 @@ function clusterColumns(tableRows) {
  * Analyze a PDF page's text content into structured document blocks:
  * { margins, bodySize, fonts, blocks: [ { type: 'paragraph'|'heading'|'table'|'list', ... } ] }
  */
-export function analyzePdfPage(items = [], styles = {}, pageWidth = 595.28, pageHeight = 841.89, headerFooter = null) {
+export function analyzePdfPage(items = [], styles = {}, pageWidth = 595.28, pageHeight = 841.89, headerFooter = null, vectorData = null) {
   const tokens = extractTokens(items, styles);
   if (!tokens.length) {
     return {
@@ -349,9 +349,20 @@ export function analyzePdfPage(items = [], styles = {}, pageWidth = 595.28, page
         if (cols.length >= 2) {
           const prevY = i > 0 ? enrichedLines[i - 1].y : null;
           const spaceBefore = prevY != null ? Math.max(0, Math.min(360, Math.round((prevY - line.y - bodySize) * 14))) : 0;
+          const tableTopTopDown = pageHeight - (tableRows[0].y + tableRows[0].size);
+          const tableBotTopDown = pageHeight - (tableRows[tableRows.length - 1].y - 4);
+          // Only draw visible table grid borders when REAL PDF stroked lines exist nearby
+          // (or when vectorData was not supplied, preserving unit-test compatibility).
+          let hasGridLines = !vectorData;
+          if (vectorData) {
+            const hHits = (vectorData.hLines || []).filter((hl) => hl.y >= tableTopTopDown - 18 && hl.y <= tableBotTopDown + 18 && hl.w >= 40).length;
+            const vHits = (vectorData.vLines || []).filter((vl) => vl.y + vl.h >= tableTopTopDown - 12 && vl.y <= tableBotTopDown + 12 && vl.h >= 14).length;
+            const boxHits = (vectorData.rects || []).filter((r) => r.stroke && !r.isPageBorder && r.y <= tableTopTopDown + 10 && r.y + r.h >= tableBotTopDown - 10 && r.w >= 80).length;
+            hasGridLines = (hHits >= 2 && vHits >= 2) || boxHits >= 1 && (hHits >= 2 || vHits >= 2);
+          }
           blocks.push({
             type: 'table',
-            borderless: false,
+            borderless: !hasGridLines,
             topY: tableRows[0].y,
             bottomY: tableRows[tableRows.length - 1].y,
             spaceBefore,
@@ -453,6 +464,27 @@ export function analyzePdfPage(items = [], styles = {}, pageWidth = 595.28, page
     i += 1;
   }
 
+  // Attach matching vector box borders (e.g. rounded subject title box) & highlight fills
+  // (e.g. yellow VISION / MISSION headings) from PDF vector graphics onto analyzed blocks.
+  if (vectorData?.rects?.length) {
+    for (const block of blocks) {
+      if (block.type === 'table' || block.lastY == null || block.startX == null) continue;
+      const cx = ((block.startX || 0) + (block.endX || block.startX + 40)) / 2;
+      const cy = pageHeight - block.lastY - (block.size || bodySize) * 0.4;
+      for (const r of vectorData.rects) {
+        if (r.isPageBorder || r.w > pageWidth * 0.92 && r.h > pageHeight * 0.92) continue;
+        const inside = cx >= r.x - 4 && cx <= r.x + r.w + 4 && cy >= r.y - 4 && cy <= r.y + r.h + 4;
+        if (!inside) continue;
+        if (r.fill && r.fill !== 'FFFFFF' && !block.shadingFill && r.h <= (block.size || bodySize) * 3.5) {
+          block.shadingFill = r.fill;
+        }
+        if (r.stroke && !block.boxBorder && r.w >= 40 && r.h >= 12 && r.h <= pageHeight * 0.4) {
+          block.boxBorder = { color: r.stroke, width: r.strokeWidth || 1, x: r.x, y: r.y, w: r.w, h: r.h, rounded: Boolean(r.rounded) };
+        }
+      }
+    }
+  }
+
   return {
     margins: {
       top: Math.round(marginTopPt * 20),
@@ -465,6 +497,7 @@ export function analyzePdfPage(items = [], styles = {}, pageWidth = 595.28, page
     bodySize,
     fonts,
     blocks,
+    pageBorder: vectorData?.pageBorder || null,
   };
 }
 
@@ -681,15 +714,36 @@ export function buildPositionedLayoutDocxChildren(analysis, docxLib, contentWidt
       }));
       children.push(new Paragraph({ spacing: { before: 40, after: 40 }, children: [] }));
     } else if (block.startX != null && block.lastY != null) {
-      const boxW = Math.max(40, (block.endX || block.startX + 120) - block.startX + (block.size || 11));
-      const topPt = Math.max(0, pageHeightPt - block.lastY - (block.size || 11));
+      const sz = block.size || 11;
+      const box = block.boxBorder;
+      const rawLeftPt = box ? box.x : block.startX;
+      const rawWidthPt = box
+        ? box.w
+        : Math.max(48, (block.endX || block.startX + 120) - block.startX + Math.max(24, sz * 2.4));
+      const maxWidthPt = Math.max(60, (contentWidthTwips / 20) + 96 - rawLeftPt);
+      const boxW = Math.min(rawWidthPt, Math.max(rawWidthPt, Math.min(rawWidthPt, maxWidthPt)));
+      const topPt = box ? Math.max(0, box.y) : Math.max(0, pageHeightPt - block.lastY - sz);
+      const boxHPt = box ? Math.max(sz * 1.5, box.h) : Math.max(sz * 1.6, sz * 1.9);
+      const alignMap = AlignmentType
+        ? { center: AlignmentType.CENTER, right: AlignmentType.RIGHT, justify: AlignmentType.JUSTIFIED, left: AlignmentType.LEFT }
+        : {};
+      const borderSpec = box
+        ? { style: BorderStyle.SINGLE, size: Math.max(6, Math.round((box.width || 1) * 8)), color: box.color || '111827', space: 6 }
+        : undefined;
       children.push(new Paragraph({
-        spacing: { before: 0, after: 0, line: Math.round((block.size || 11) * 24) },
+        alignment: box ? AlignmentType.CENTER : (alignMap[block.align] || AlignmentType.LEFT),
+        spacing: { before: 0, after: 0, line: Math.round(sz * 24) },
+        shading: block.shadingFill && docxLib.ShadingType
+          ? { fill: block.shadingFill, type: docxLib.ShadingType.CLEAR }
+          : undefined,
+        border: borderSpec
+          ? { top: borderSpec, bottom: borderSpec, left: borderSpec, right: borderSpec }
+          : undefined,
         frame: {
           type: 'absolute',
-          position: { x: Math.max(0, Math.round(block.startX * 20)), y: Math.round(topPt * 20) },
+          position: { x: Math.max(0, Math.round(rawLeftPt * 20)), y: Math.round(topPt * 20) },
           width: Math.round(boxW * 20),
-          height: Math.round((block.size || 11) * 32),
+          height: Math.round(boxHPt * 20),
           anchor: { horizontal: FrameAnchorType.PAGE, vertical: FrameAnchorType.PAGE },
           wrap: FrameWrap.NONE,
           space: { horizontal: 0, vertical: 0 },
@@ -707,16 +761,43 @@ export function buildPositionedLayoutDocxChildren(analysis, docxLib, contentWidt
   const maxImgWidthPx = Math.max(120, Math.round((contentWidthTwips / 20) * 1.333));
   for (const img of pageImages) {
     if (!img?.bytes?.length || !img.width || !img.height) continue;
-    const scale = Math.min(1, maxImgWidthPx / img.width, 480 / img.height);
-    children.push(new Paragraph({
-      spacing: { before: 80, after: 80 },
-      alignment: AlignmentType.CENTER,
-      children: [new ImageRun({
-        type: 'png',
-        data: img.bytes,
-        transformation: { width: Math.max(16, Math.round(img.width * scale)), height: Math.max(16, Math.round(img.height * scale)) },
-      })],
-    }));
+    const hasExactBox = Number.isFinite(img.x) && Number.isFinite(img.y) && img.drawWidth > 0 && img.drawHeight > 0;
+    if (hasExactBox && docxLib.HorizontalPositionRelativeFrom && docxLib.VerticalPositionRelativeFrom && docxLib.TextWrappingType) {
+      const wPx = Math.max(12, Math.round(img.drawWidth * (96 / 72)));
+      const hPx = Math.max(12, Math.round(img.drawHeight * (96 / 72)));
+      children.push(new Paragraph({
+        spacing: { before: 0, after: 0 },
+        children: [new ImageRun({
+          type: 'png',
+          data: img.bytes,
+          transformation: { width: wPx, height: hPx },
+          floating: {
+            horizontalPosition: {
+              relative: docxLib.HorizontalPositionRelativeFrom.PAGE,
+              offset: Math.max(0, Math.round(img.x * 12700)),
+            },
+            verticalPosition: {
+              relative: docxLib.VerticalPositionRelativeFrom.PAGE,
+              offset: Math.max(0, Math.round(img.y * 12700)),
+            },
+            wrap: { type: docxLib.TextWrappingType.NONE },
+            behindDocument: false,
+            allowOverlap: true,
+          },
+        })],
+      }));
+    } else {
+      const scale = Math.min(1, maxImgWidthPx / img.width, 480 / img.height);
+      children.push(new Paragraph({
+        spacing: { before: 80, after: 80 },
+        alignment: AlignmentType.CENTER,
+        children: [new ImageRun({
+          type: 'png',
+          data: img.bytes,
+          transformation: { width: Math.max(16, Math.round(img.width * scale)), height: Math.max(16, Math.round(img.height * scale)) },
+        })],
+      }));
+    }
   }
 
   return children;

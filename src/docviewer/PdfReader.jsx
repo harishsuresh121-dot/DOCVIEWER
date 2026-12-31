@@ -3,6 +3,7 @@ import * as pdfjsLib from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { ChevronLeft, ChevronRight, CornerDownRight, Share2, ZoomIn, ZoomOut } from 'lucide-react';
 import { useI18n } from './i18n';
+import { normalizeSafeUrl } from './hyperlinks';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 
@@ -10,9 +11,11 @@ const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 3;
 const ZOOM_STEP = 0.25;
 
-function PdfPage({ doc, number, width }) {
+function PdfPage({ doc, number, width, onOpenLink, onLinkMenu, onJumpPage }) {
   const { t } = useI18n();
   const canvasRef = useRef(null);
+  const [links, setLinks] = useState([]);
+  const [cssSize, setCssSize] = useState({ w: Math.floor(width), h: Math.floor(width * 1.414) });
 
   useEffect(() => {
     let cancelled = false;
@@ -32,18 +35,68 @@ function PdfPage({ doc, number, width }) {
         const maxPixels = 12000000;
         const renderScale = Math.min(wanted, Math.sqrt(maxPixels / Math.max(base.width * base.height, 1)));
         const viewport = page.getViewport({ scale: renderScale });
+        const cssViewport = page.getViewport({ scale: width / base.width });
+        const cssW = Math.floor(width);
+        const cssH = Math.floor((width * base.height) / base.width);
+        if (!cancelled) setCssSize({ w: cssW, h: cssH });
+
         const canvas = canvasRef.current;
         if (!canvas || cancelled) return;
         canvas.width = Math.max(1, Math.floor(viewport.width));
         canvas.height = Math.max(1, Math.floor(viewport.height));
-        canvas.style.width = `${Math.floor(width)}px`;
-        canvas.style.height = `${Math.floor((width * base.height) / base.width)}px`;
+        canvas.style.width = `${cssW}px`;
+        canvas.style.height = `${cssH}px`;
         const context = canvas.getContext('2d', { alpha: false });
         task = page.render({ canvasContext: context, viewport });
         await task.promise;
+
+        // Extract genuine PDF link annotations mapped cleanly onto the zoomed/rotated viewport.
+        try {
+          const anns = await page.getAnnotations({ intent: 'display' });
+          if (!cancelled && Array.isArray(anns)) {
+            const parsed = [];
+            for (const ann of anns) {
+              if (ann.subtype !== 'Link' || !Array.isArray(ann.rect)) continue;
+              const [x1, y1, x2, y2] = ann.rect;
+              const [a, b, c, d, e, f] = cssViewport.transform;
+              const p1x = a * x1 + c * y1 + e;
+              const p1y = b * x1 + d * y1 + f;
+              const p2x = a * x2 + c * y2 + e;
+              const p2y = b * x2 + d * y2 + f;
+              const left = Math.min(p1x, p2x);
+              const top = Math.min(p1y, p2y);
+              const w = Math.abs(p2x - p1x);
+              const h = Math.abs(p2y - p1y);
+              if (w < 2 || h < 2) continue;
+
+              if (ann.url || ann.unsafeUrl) {
+                const candidate = ann.url || ann.unsafeUrl;
+                const check = normalizeSafeUrl(candidate);
+                if (check.ok) {
+                  parsed.push({
+                    id: ann.id || `${left}-${top}-${parsed.length}`,
+                    left, top, width: w, height: h,
+                    url: check.url,
+                    internal: false,
+                    label: ann.title || check.host,
+                  });
+                }
+              } else if (ann.dest) {
+                parsed.push({
+                  id: ann.id || `${left}-${top}-${parsed.length}`,
+                  left, top, width: w, height: h,
+                  dest: ann.dest,
+                  internal: true,
+                  label: 'Internal page link',
+                });
+              }
+            }
+            setLinks(parsed);
+          }
+        } catch {
+          /* Link annotation extraction is best-effort. */
+        }
       } catch (renderError) {
-        // Closing or changing zoom/page cancels in-flight renders; pdf.js may reject
-        // these with "Rendering cancelled" or "Transport destroyed" after cleanup.
         if (!cancelled && renderError?.name !== 'RenderingCancelledException') console.error(renderError);
       } finally {
         try { pageRef?.cleanup(); } catch { /* noop */ }
@@ -63,10 +116,53 @@ function PdfPage({ doc, number, width }) {
     };
   }, [doc, number, width]);
 
-  return <canvas ref={canvasRef} data-page={number} className="dv-pdf-page" aria-label={t('pdf.pageAria', { 0: number })} />;
+  const handleInternalJump = async (dest) => {
+    try {
+      const explicit = typeof dest === 'string' ? await doc.getDestination(dest) : dest;
+      if (Array.isArray(explicit) && explicit[0]) {
+        const idx = await doc.getPageIndex(explicit[0]);
+        onJumpPage?.(idx + 1);
+      }
+    } catch {
+      /* Ignore broken destination */
+    }
+  };
+
+  return (
+    <div className="dv-pdf-page-wrap" style={{ width: cssSize.w, height: cssSize.h, position: 'relative' }}>
+      <canvas ref={canvasRef} data-page={number} className="dv-pdf-page" aria-label={t('pdf.pageAria', { 0: number })} />
+      {links.length > 0 && (
+        <div className="dv-pdf-link-layer" aria-label={`Links on page ${number}`}>
+          {links.map((lk) => (
+            <a
+              key={lk.id}
+              className="dv-pdf-link"
+              href={lk.internal ? '#page' : lk.url}
+              target={lk.internal ? undefined : '_blank'}
+              rel={lk.internal ? undefined : 'noopener noreferrer'}
+              title={lk.internal ? lk.label : lk.url}
+              aria-label={lk.internal ? lk.label : `Open link ${lk.url}`}
+              style={{ left: lk.left, top: lk.top, width: lk.width, height: lk.height }}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                if (lk.internal) handleInternalJump(lk.dest);
+                else onOpenLink?.(lk.url, lk.label);
+              }}
+              onContextMenu={(e) => {
+                if (lk.internal) return;
+                e.preventDefault();
+                onLinkMenu?.({ url: lk.url, text: lk.label });
+              }}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
-export default function PdfReader({ blob, onShare, initialProgress, onProgress }) {
+export default function PdfReader({ blob, onShare, initialProgress, onProgress, onOpenLink, onLinkMenu }) {
   const { t } = useI18n();
   const [doc, setDoc] = useState(null);
   const [pages, setPages] = useState(0);
@@ -298,7 +394,15 @@ export default function PdfReader({ blob, onShare, initialProgress, onProgress }
         {doc &&
           width > 0 &&
           Array.from({ length: Math.min(pages, shown) }, (_, index) => (
-            <PdfPage key={index + 1} doc={doc} number={index + 1} width={width} />
+            <PdfPage
+              key={index + 1}
+              doc={doc}
+              number={index + 1}
+              width={width}
+              onOpenLink={onOpenLink}
+              onLinkMenu={onLinkMenu}
+              onJumpPage={jumpTo}
+            />
           ))}
         {doc && shown < pages && (
           <button className="dv-load-more" onClick={() => setShown((value) => Math.min(pages, value + 8))}>

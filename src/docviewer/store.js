@@ -285,6 +285,7 @@ export const TYPE_BY_EXT = {
   webp: 'image',
   gif: 'image',
   bmp: 'image',
+  zip: 'zip',
 };
 
 export const TYPE_LABEL = {
@@ -294,6 +295,7 @@ export const TYPE_LABEL = {
   ppt: 'PPT',
   txt: 'TXT',
   image: 'Image',
+  zip: 'ZIP',
   other: 'File',
 };
 

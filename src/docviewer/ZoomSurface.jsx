@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Minus, Plus, Maximize2, RotateCcw } from 'lucide-react';
 import { getDocZoom, getPrefs, saveDocZoom } from './prefs';
 
-const PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 5];
+const PRESETS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 5];
 
 /**
  * Universal native-feel pinch-to-zoom container for PDF, Word, Excel, PowerPoint,
@@ -16,7 +16,7 @@ const PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4, 5];
 export default function ZoomSurface({
   children,
   docKey = '',
-  minScale = 0.5,
+  minScale = 0.25,
   maxScale = 5,
   className = '',
   controlledScale = null,
@@ -52,10 +52,8 @@ export default function ZoomSurface({
   });
 
   const [displayScale, setDisplayScale] = useState(stateRef.current.scale);
-  const [controlsVisible, setControlsVisible] = useState(true);
   const [hudVisible, setHudVisible] = useState(false);
   const [presetOpen, setPresetOpen] = useState(false);
-  const hideTimerRef = useRef(null);
   const hudTimerRef = useRef(null);
 
   const clampScale = useCallback((v) => Math.max(minScale, Math.min(maxScale, v)), [minScale, maxScale]);
@@ -89,12 +87,7 @@ export default function ZoomSurface({
   }, [docKey, onScaleChange]);
 
   const showControls = useCallback(() => {
-    setControlsVisible(true);
-    clearTimeout(hideTimerRef.current);
-    hideTimerRef.current = setTimeout(() => {
-      setControlsVisible(false);
-      setPresetOpen(false);
-    }, 3000);
+    /* Zoom bar stays persistently visible at the bottom when enabled in Settings. */
   }, []);
 
   const flashHud = useCallback(() => {
@@ -149,16 +142,14 @@ export default function ZoomSurface({
     }
   }, [controlledScale, applyTransform, clampPan, clampScale]);
 
-  // Initial load of remembered zoom + auto-hide timer
+  // Initial load of remembered zoom
   useEffect(() => {
     applyTransform(false);
-    showControls();
     return () => {
-      clearTimeout(hideTimerRef.current);
       clearTimeout(hudTimerRef.current);
       if (stateRef.current.rafId) cancelAnimationFrame(stateRef.current.rafId);
     };
-  }, [applyTransform, showControls]);
+  }, [applyTransform]);
 
   // Desktop Ctrl/Cmd + wheel zoom & keyboard shortcuts
   useEffect(() => {
@@ -278,35 +269,55 @@ export default function ZoomSurface({
 
   return (
     <div
-      ref={containerRef}
-      className={`dv-zoom-surface ${className}`}
+      className={`dv-zoom-shell ${className}`}
       style={{
-        position: 'relative',
-        overflow: displayScale > 1.02 ? 'hidden' : 'auto',
-        touchAction: displayScale > 1.02 ? 'none' : 'pan-y',
+        display: 'flex',
+        flexDirection: 'column',
         width: '100%',
         height: '100%',
-      }}
-      onPointerDown={onPointerDown}
-      onPointerMove={onPointerMove}
-      onPointerUp={onPointerUpOrCancel}
-      onPointerCancel={onPointerUpOrCancel}
-      onDoubleClick={(e) => {
-        if (!doubleTapEnabled || disabled || e.target.closest?.('.dv-zoom-bar')) return;
-        if (stateRef.current.scale > 1.2) resetZoom();
-        else setZoom(2, e.clientX, e.clientY);
+        minHeight: 0,
+        minWidth: 0,
+        flex: 1,
+        position: 'relative',
       }}
     >
       <div
-        ref={contentRef}
-        className="dv-zoom-content"
+        ref={containerRef}
+        className="dv-zoom-surface"
         style={{
-          transformOrigin: 'center center',
-          willChange: 'transform',
-          transition: reducedMotion ? 'none' : 'transform 180ms cubic-bezier(.22,.61,.36,1)',
+          position: 'relative',
+          flex: 1,
+          minHeight: 0,
+          minWidth: 0,
+          overflow: displayScale > 1.02 ? 'hidden' : 'auto',
+          touchAction: displayScale > 1.02 ? 'none' : 'pan-x pan-y',
+          width: '100%',
+        }}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUpOrCancel}
+        onPointerCancel={onPointerUpOrCancel}
+        onDoubleClick={(e) => {
+          if (!doubleTapEnabled || disabled || e.target.closest?.('.dv-zoom-bar')) return;
+          if (stateRef.current.scale > 1.2) resetZoom();
+          else setZoom(2, e.clientX, e.clientY);
         }}
       >
-        {children}
+        <div
+          ref={contentRef}
+          className="dv-zoom-content"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            minHeight: '100%',
+            width: '100%',
+            transformOrigin: 'top center',
+            willChange: 'transform',
+            transition: reducedMotion ? 'none' : 'transform 180ms cubic-bezier(.22,.61,.36,1)',
+          }}
+        >
+          {children}
+        </div>
       </div>
 
       {hudVisible && (
@@ -320,7 +331,7 @@ export default function ZoomSurface({
             transform: 'translate(-50%, -50%)',
             padding: '8px 16px',
             borderRadius: 999,
-            background: 'rgba(13,14,17,0.82)',
+            background: 'rgba(13,14,17,0.86)',
             color: '#fff',
             fontWeight: 600,
             fontSize: 15,
@@ -332,65 +343,26 @@ export default function ZoomSurface({
         </div>
       )}
 
-      {showControlsPref && !disabled && (
-        <div
-          className="dv-zoom-bar"
-          style={{
-            position: 'sticky',
-            bottom: 'max(14px, env(safe-area-inset-bottom))',
-            margin: '0 auto',
-            width: 'fit-content',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 4,
-            padding: '4px 6px',
-            borderRadius: 999,
-            background: 'rgba(27,28,33,0.92)',
-            border: '1px solid rgba(255,255,255,0.1)',
-            color: '#F8F9FB',
-            opacity: controlsVisible ? 1 : 0,
-            pointerEvents: controlsVisible ? 'auto' : 'none',
-            transition: 'opacity 200ms ease',
-            zIndex: 45,
-          }}
-        >
-          <button type="button" aria-label="Zoom out" onClick={() => setZoom(stateRef.current.scale - 0.25)} style={btnStyle}>
-            <Minus size={15} />
-          </button>
-          <button
-            type="button"
-            aria-label="Select zoom percentage"
-            onClick={() => { setPresetOpen((v) => !v); showControls(); }}
-            style={{ ...btnStyle, width: 'auto', padding: '0 8px', fontSize: 12, fontWeight: 600, color: displayScale !== 1 ? '#FF6500' : '#F8F9FB' }}
-          >
-            {pct}%
-          </button>
-          <button type="button" aria-label="Zoom in" onClick={() => setZoom(stateRef.current.scale + 0.25)} style={btnStyle}>
-            <Plus size={15} />
-          </button>
-          <button type="button" aria-label="Fit to screen" onClick={resetZoom} style={{ ...btnStyle, width: 'auto', padding: '0 8px', fontSize: 12, gap: 4 }}>
-            {displayScale !== 1 ? <RotateCcw size={13} /> : <Maximize2 size={13} />} Fit
-          </button>
-        </div>
-      )}
-
-      {presetOpen && showControlsPref && (
+      {presetOpen && showControlsPref && !disabled && (
         <div
           className="dv-zoom-presets"
           style={{
-            position: 'sticky',
-            bottom: 58,
-            margin: '0 auto',
-            width: 'fit-content',
+            position: 'absolute',
+            left: '50%',
+            bottom: 'calc(64px + env(safe-area-inset-bottom, 0px))',
+            transform: 'translateX(-50%)',
             display: 'flex',
             flexWrap: 'wrap',
-            gap: 4,
+            justifyContent: 'center',
+            gap: 6,
             padding: 8,
             borderRadius: 14,
             background: '#1B1C21',
             border: '1px solid #2B2D34',
+            boxShadow: '0 10px 28px rgba(0,0,0,0.45)',
             zIndex: 46,
-            maxWidth: '92vw',
+            maxWidth: '94vw',
+            width: 'max-content',
           }}
         >
           {PRESETS.filter((p) => p >= minScale && p <= maxScale).map((p) => (
@@ -399,12 +371,13 @@ export default function ZoomSurface({
               type="button"
               onClick={() => { setZoom(p); setPresetOpen(false); }}
               style={{
-                padding: '6px 10px',
-                borderRadius: 8,
+                minHeight: 40,
+                padding: '6px 12px',
+                borderRadius: 10,
                 border: 'none',
                 background: Math.abs(displayScale - p) < 0.03 ? '#FF6500' : '#23252B',
                 color: '#F8F9FB',
-                fontSize: 12,
+                fontSize: 13,
                 fontWeight: 600,
                 cursor: 'pointer',
               }}
@@ -412,6 +385,56 @@ export default function ZoomSurface({
               {Math.round(p * 100)}%
             </button>
           ))}
+        </div>
+      )}
+
+      {showControlsPref && !disabled && (
+        <div
+          className="dv-zoom-dock"
+          style={{
+            flexShrink: 0,
+            display: 'flex',
+            justifyContent: 'center',
+            alignItems: 'center',
+            padding: '8px 12px calc(8px + env(safe-area-inset-bottom, 0px))',
+            background: 'var(--bg, #141519)',
+            borderTop: '1px solid var(--line, #2B2D34)',
+            zIndex: 45,
+          }}
+        >
+          <div
+            className="dv-zoom-bar"
+            role="toolbar"
+            aria-label="Zoom controls"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 4,
+              padding: '2px 6px',
+              borderRadius: 999,
+              background: '#1B1C21',
+              border: '1px solid #2B2D34',
+              color: '#F8F9FB',
+            }}
+          >
+            <button type="button" aria-label="Zoom out" onClick={() => setZoom(stateRef.current.scale - 0.25)} style={btnStyle}>
+              <Minus size={18} />
+            </button>
+            <button
+              type="button"
+              aria-label="Select zoom percentage"
+              onClick={() => setPresetOpen((v) => !v)}
+              style={{ ...btnStyle, width: 'auto', minWidth: 64, padding: '0 10px', fontSize: 13, fontWeight: 700, color: displayScale !== 1 ? '#FF6500' : '#F8F9FB' }}
+            >
+              {pct}%
+            </button>
+            <button type="button" aria-label="Zoom in" onClick={() => setZoom(stateRef.current.scale + 0.25)} style={btnStyle}>
+              <Plus size={18} />
+            </button>
+            <button type="button" aria-label="Fit to screen" onClick={resetZoom} style={{ ...btnStyle, width: 'auto', padding: '0 12px', fontSize: 13, fontWeight: 600, gap: 5 }}>
+              {displayScale !== 1 ? <RotateCcw size={15} /> : <Maximize2 size={15} />} Fit
+            </button>
+          </div>
         </div>
       )}
     </div>
@@ -422,8 +445,8 @@ const btnStyle = {
   display: 'inline-flex',
   alignItems: 'center',
   justifyContent: 'center',
-  width: 30,
-  height: 30,
+  minWidth: 44,
+  minHeight: 44,
   borderRadius: 999,
   border: 'none',
   background: 'transparent',

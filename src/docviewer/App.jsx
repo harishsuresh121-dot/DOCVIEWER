@@ -20,6 +20,7 @@ import {
   deleteFolderRecord,
   deleteTrash,
   emptyTrashStore,
+  formatSize,
   isSupported,
   loadFiles,
   loadFolders,
@@ -37,6 +38,22 @@ import AppLogo, { APP_LOGOS, DEFAULT_APP_LOGO } from './AppLogo';
 import { applyAppearance, getPrefs, recordToolUsage, savePrefs, haptic } from './prefs';
 import { clearThumbnailCache, dropThumbnail } from './thumbnails';
 import { drafts, DRAFT_KEYS } from './drafts';
+import {
+  cleanupIncomingTemp,
+  readIncomingAsFile,
+  resolveIncomingFileName,
+  startIncomingFileListener,
+} from './incomingFiles';
+import { saveConvertedFile } from './fileSaveService';
+import {
+  FOLDER_COLORS,
+  collectSubtreeFolderIds,
+  folderColorHex,
+  getFolderPathString,
+  isDescendantFolder,
+  resolveCopyName,
+  validateFolderName,
+} from './folderOps';
 import './docviewer.css';
 
 const ToolWorkbench = lazy(() => import('./ToolWorkbench'));
@@ -130,10 +147,12 @@ export default function App() {
   const [moveBusy, setMoveBusy] = useState(false);
   const [folderCreateOpen, setFolderCreateOpen] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
+  const [newFolderColor, setNewFolderColor] = useState('orange');
   const [newFolderError, setNewFolderError] = useState('');
   const [newFolderBusy, setNewFolderBusy] = useState(false);
   const [storageOpen, setStorageOpen] = useState(false);
   const [storageInfo, setStorageInfo] = useState(null);
+  const [incomingBatch, setIncomingBatch] = useState(null);
   const [banner, setBanner] = useState(() => localStorage.getItem('docviewer-banner') !== '0');
   const [theme, setTheme] = useState(() => localStorage.getItem('docviewer-theme') || 'dark');
   const [resolvedTheme, setResolvedTheme] = useState(() => document.documentElement.dataset.dvTheme || 'dark');
@@ -168,6 +187,7 @@ export default function App() {
   // Returns true if it closed a screen/sheet or navigated back, false only on root Home.
   backHandlerRef.current = () => {
     if (showPermission) { setShowPermission(false); return true; }
+    if (incomingBatch) { setIncomingBatch(null); return true; }
     if (confirmDialog) { setConfirmDialog(null); return true; }
     if (actionFile) { setActionFile(null); return true; }
     if (infoFile) { setInfoFile(null); return true; }
@@ -223,6 +243,8 @@ export default function App() {
   foldersRef.current = folders;
   const filesRef = useRef(files);
   filesRef.current = files;
+  const viewerRef = useRef(viewer);
+  viewerRef.current = viewer;
 
   const notify = useCallback((message, action = null) => {
     setToast({ message, action });
@@ -342,6 +364,64 @@ export default function App() {
     [],
   );
 
+  useEffect(() => {
+    const openDescriptorDirect = async (descriptor) => {
+      if (!descriptor) return;
+      if (descriptor.error || !descriptor.ok) {
+        notify(descriptor.error || 'Unable to access this document. Please select the file again.');
+        cleanupIncomingTemp(descriptor);
+        return;
+      }
+      setBusy(t('busy.addingOne'));
+      try {
+        const file = await readIncomingAsFile(descriptor);
+        if (file.size > MAX_FILE_SIZE) {
+          notify(t('toast.tooLarge', { 0: file.name }));
+          return;
+        }
+        // Deduplicate against an existing matching record (same name & size) instead of creating copies.
+        const existing = filesRef.current.find((item) => item.name === file.name && item.size === file.size);
+        if (existing) {
+          setShowPermission(false);
+          await openFile(existing);
+          return;
+        }
+        const record = await makeFileRecord(file);
+        await saveFile(record);
+        setFiles((previous) => [record, ...previous]);
+        setShowPermission(false);
+        await openFile(record);
+      } catch (err) {
+        notify(err?.message || 'Unable to open this document. Please select the file again.');
+      } finally {
+        setBusy('');
+        cleanupIncomingTemp(descriptor);
+      }
+    };
+
+    return startIncomingFileListener((batch) => {
+      const items = Array.isArray(batch?.items) ? batch.items : [];
+      if (!items.length) return;
+      // Preserve reading position of any currently open document before switching.
+      if (viewerRef.current?.id) {
+        const latestOpen = filesRef.current.find((item) => item.id === viewerRef.current.id);
+        if (latestOpen) saveFile(latestOpen).catch(() => {});
+      }
+      if (items.length === 1) {
+        openDescriptorDirect(items[0]);
+      } else {
+        setShowPermission(false);
+        setIncomingBatch(
+          items.map((item, idx) => {
+            const meta = resolveIncomingFileName(item.name, item.signatureHex, item.mime);
+            return { ...item, _id: `${batch.fingerprint || 'b'}-${idx}`, _meta: meta };
+          }),
+        );
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const storageBytes = files.reduce((total, file) => total + (file.size || 0), 0);
   const trashBytes = trash.reduce((total, file) => total + (file.size || 0), 0);
   const showDefaultBanner = banner && Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
@@ -384,7 +464,7 @@ export default function App() {
     persistProgressSoon(fileId);
   }
 
-  async function importFiles(list, { openFirst = false } = {}) {
+  async function importFiles(list, { openFirst = false, folderId = null } = {}) {
     const incoming = Array.from(list || []);
     if (!incoming.length) return [];
     const accepted = [];
@@ -404,7 +484,7 @@ export default function App() {
     const records = [];
     for (const file of accepted) {
       try {
-        const record = await makeFileRecord(file);
+        const record = await makeFileRecord(file, folderId ? { folderId } : {});
         await saveFile(record);
         records.push(record);
       } catch {
@@ -414,7 +494,12 @@ export default function App() {
     setBusy('');
     if (records.length) {
       setFiles((previous) => [...records, ...previous]);
-      notify(records.length === 1 ? t('toast.addedOne') : t('toast.addedMany', { 0: records.length }));
+      const targetFolder = folderId ? foldersRef.current.find((f) => f.id === folderId) : null;
+      if (targetFolder) {
+        notify(records.length === 1 ? `Added "${records[0].name}" to ${targetFolder.name}.` : `Added ${records.length} files to ${targetFolder.name}.`);
+      } else {
+        notify(records.length === 1 ? t('toast.addedOne') : t('toast.addedMany', { 0: records.length }));
+      }
       if (openFirst) openFile(records[0]);
     }
     return records;
@@ -434,16 +519,30 @@ export default function App() {
     }
   }
 
-  async function createFolder(name) {
-    const value = String(name || '').trim();
-    if (!value) throw new Error(t('folder.nameRequired'));
-    if (value.length > 80) throw new Error(t('folder.nameTooLong'));
-    if (foldersRef.current.some((folder) => folder.name.toLowerCase() === value.toLowerCase())) {
-      throw new Error(t('folder.nameExists'));
-    }
-    const folder = { id: crypto.randomUUID(), name: value, createdAt: Date.now() };
+  function sortFolders(list) {
+    return list.slice().sort((a, b) => {
+      if (Boolean(a.isPinned) !== Boolean(b.isPinned)) return a.isPinned ? -1 : 1;
+      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    });
+  }
+
+  async function createFolder(name, { parentId = null, color = 'orange' } = {}) {
+    const safeParentId = parentId && foldersRef.current.some((f) => f.id === parentId) ? parentId : null;
+    const check = validateFolderName(name, foldersRef.current, { parentId: safeParentId });
+    if (!check.ok) throw new Error(check.error);
+    const now = Date.now();
+    const folder = {
+      id: crypto.randomUUID(),
+      name: check.name,
+      parentId: safeParentId,
+      color: FOLDER_COLORS.some((c) => c.id === color) ? color : 'orange',
+      isPinned: false,
+      starred: false,
+      createdAt: now,
+      updatedAt: now,
+    };
     await saveFolder(folder);
-    const nextFolders = [...foldersRef.current, folder].sort((a, b) => a.name.localeCompare(b.name));
+    const nextFolders = sortFolders([...foldersRef.current, folder]);
     foldersRef.current = nextFolders;
     setFolders(nextFolders);
     return folder;
@@ -454,12 +553,13 @@ export default function App() {
     setNewFolderBusy(true);
     setNewFolderError('');
     try {
-      await createFolder(newFolderName);
+      const created = await createFolder(newFolderName, { color: newFolderColor });
       setFolderCreateOpen(false);
       setNewFolderName('');
+      setNewFolderColor('orange');
       setCategory('directories');
       setTab('recent');
-      notify(`Folder "${newFolderName.trim()}" created.`);
+      notify(`Folder "${created.name}" created.`);
     } catch (error) {
       setNewFolderError(error.message || t('folder.failed'));
     } finally {
@@ -467,42 +567,108 @@ export default function App() {
     }
   }
 
-  async function renameFolder(folderId, name) {
-    const value = String(name || '').trim();
+  async function updateFolderMeta(folderId, patch = {}) {
     const folder = foldersRef.current.find((item) => item.id === folderId);
     if (!folder) throw new Error(t('folder.missing'));
-    if (!value) throw new Error(t('folder.nameRequired'));
-    if (value.length > 80) throw new Error(t('folder.nameTooLong'));
-    if (foldersRef.current.some((item) => item.id !== folderId && item.name.toLowerCase() === value.toLowerCase())) {
-      throw new Error(t('folder.nameExists'));
+    const nextParentId = patch.parentId !== undefined ? (patch.parentId || null) : (folder.parentId || null);
+    if (nextParentId && isDescendantFolder(nextParentId, folderId, foldersRef.current)) {
+      throw new Error('Cannot move a folder into itself or its own subfolder.');
     }
-    const next = { ...folder, name: value, updatedAt: Date.now() };
+    if (nextParentId && !foldersRef.current.some((f) => f.id === nextParentId)) {
+      throw new Error('Target parent folder was not found.');
+    }
+    const candidateName = patch.name !== undefined ? patch.name : folder.name;
+    const check = validateFolderName(candidateName, foldersRef.current, { parentId: nextParentId, excludeId: folderId });
+    if (!check.ok) throw new Error(check.error);
+    const next = {
+      ...folder,
+      name: check.name,
+      parentId: nextParentId,
+      color: patch.color && FOLDER_COLORS.some((c) => c.id === patch.color) ? patch.color : (folder.color || 'orange'),
+      isPinned: patch.isPinned !== undefined ? Boolean(patch.isPinned) : Boolean(folder.isPinned),
+      starred: patch.starred !== undefined ? Boolean(patch.starred) : Boolean(folder.starred),
+      updatedAt: Date.now(),
+    };
     await saveFolder(next);
-    const nextFolders = foldersRef.current.map((item) => (item.id === folderId ? next : item)).sort((a, b) => a.name.localeCompare(b.name));
+    const nextFolders = sortFolders(foldersRef.current.map((item) => (item.id === folderId ? next : item)));
     foldersRef.current = nextFolders;
     setFolders(nextFolders);
     return next;
   }
 
-  async function deleteFolder(folderId) {
+  async function renameFolder(folderId, name) {
+    return updateFolderMeta(folderId, { name });
+  }
+
+  async function deleteFolder(folderId, { mode = 'keep' } = {}) {
     const folder = foldersRef.current.find((item) => item.id === folderId);
     if (!folder) throw new Error(t('folder.missing'));
-    const targets = filesRef.current.filter((file) => file.folderId === folderId);
-    await Promise.all(
-      targets.map((file) => {
-        const next = { ...file, folderId: null };
-        return saveFile(next);
-      }),
-    );
-    setFiles((previous) =>
-      previous.map((file) => (file.folderId === folderId ? { ...file, folderId: null } : file)),
-    );
-    setViewer((current) => (current && current.folderId === folderId ? { ...current, folderId: null } : current));
-    await deleteFolderRecord(folderId);
-    const nextFolders = foldersRef.current.filter((item) => item.id !== folderId);
+    const subtreeIds = collectSubtreeFolderIds(folderId, foldersRef.current);
+    const subtreeSet = new Set(subtreeIds);
+    const targets = filesRef.current.filter((file) => file.folderId && subtreeSet.has(file.folderId));
+    if (mode === 'trash' && targets.length) {
+      const now = Date.now();
+      const trashed = targets.map((file) => ({ ...file, deletedAt: now }));
+      const ids = new Set(trashed.map((item) => item.id));
+      await Promise.all(trashed.map((item) => Promise.all([saveTrash(item), deleteFile(item.id)])));
+      setFiles((previous) => previous.filter((file) => !ids.has(file.id)));
+      setTrash((previous) => [...trashed, ...previous]);
+      if (viewer && ids.has(viewer.id)) setViewer(null);
+      notify(`Deleted "${folder.name}". ${trashed.length} file${trashed.length === 1 ? '' : 's'} moved to Recycle Bin.`, {
+        label: 'Undo',
+        onClick: () => restoreFiles(trashed),
+      });
+    } else {
+      await Promise.all(
+        targets.map((file) => saveFile({ ...file, folderId: null })),
+      );
+      setFiles((previous) =>
+        previous.map((file) => (file.folderId && subtreeSet.has(file.folderId) ? { ...file, folderId: null } : file)),
+      );
+      setViewer((current) => (current && current.folderId && subtreeSet.has(current.folderId) ? { ...current, folderId: null } : current));
+      notify(targets.length ? t('toast.folderDeletedFiles', { 0: folder.name, 1: targets.length }) : t('toast.folderDeleted', { 0: folder.name }));
+    }
+    await Promise.all(subtreeIds.map((id) => deleteFolderRecord(id)));
+    const nextFolders = foldersRef.current.filter((item) => !subtreeSet.has(item.id));
     foldersRef.current = nextFolders;
     setFolders(nextFolders);
-    notify(targets.length ? t('toast.folderDeletedFiles', { 0: folder.name, 1: targets.length }) : t('toast.folderDeleted', { 0: folder.name }));
+  }
+
+  async function copyFilesToFolder(targets, folderId = null) {
+    const targetFolder = folderId ? foldersRef.current.find((folder) => folder.id === folderId) : null;
+    if (folderId && !targetFolder) throw new Error(t('folder.missing'));
+    const list = (Array.isArray(targets) ? targets : [targets]).map(currentFile).filter(Boolean);
+    if (!list.length) return [];
+    const existingNames = filesRef.current
+      .filter((f) => (f.folderId || null) === (folderId || null))
+      .map((f) => f.name);
+    const created = [];
+    for (const file of list) {
+      if (!file.blob) continue;
+      const copyName = resolveCopyName(file.name, existingNames);
+      existingNames.push(copyName);
+      const copyBlob = new File([file.blob], copyName, { type: file.blob.type || 'application/octet-stream' });
+      const record = await makeFileRecord(copyBlob, {
+        name: copyName,
+        type: file.type,
+        folderId: folderId || null,
+      });
+      await saveFile(record);
+      created.push(record);
+    }
+    if (created.length) {
+      setFiles((previous) => [...created, ...previous]);
+      const destLabel = targetFolder ? targetFolder.name : 'Library Root';
+      notify(created.length === 1 ? `Copied "${created[0].name}" to ${destLabel}.` : `Copied ${created.length} files to ${destLabel}.`);
+    }
+    return created;
+  }
+
+  async function addExistingFilesToFolder(fileIds, folderId) {
+    const ids = new Set(Array.isArray(fileIds) ? fileIds : [fileIds]);
+    const targets = filesRef.current.filter((f) => ids.has(f.id));
+    if (!targets.length) return;
+    await moveFilesToFolder(targets, folderId);
   }
 
   async function moveFilesToFolder(targets, folderId) {
@@ -637,6 +803,7 @@ export default function App() {
       );
       await saveFile(record);
       setFiles((previous) => [record, ...previous]);
+      saveConvertedFile(blob, record.name).catch(() => {});
       setBusy('');
       openFile(record);
       notify(t('toast.scanSaved'));
@@ -655,6 +822,7 @@ export default function App() {
       await saveFile(record);
       drafts.remove(DRAFT_KEYS.createPdf);
       setFiles((previous) => [record, ...previous]);
+      saveConvertedFile(blob, record.name).catch(() => {});
       setCreatePdf(false);
       setBusy('');
       openFile(record);
@@ -674,6 +842,7 @@ export default function App() {
       await saveFile(record);
       drafts.remove(DRAFT_KEYS.createTxt);
       setFiles((previous) => [record, ...previous]);
+      saveConvertedFile(record.blob, record.name).catch(() => {});
       setCreateTxt(false);
       openFile(record);
       notify(t('toast.txtCreated'));
@@ -699,8 +868,9 @@ export default function App() {
     return undefined;
   }
 
-  async function saveOutput({ name, blob }) {
-    const record = await makeFileRecord(new File([blob], name, { type: blob.type }));
+  async function saveOutput({ name, blob, folderId = null }) {
+    const safeFolderId = folderId && foldersRef.current.some((f) => f.id === folderId) ? folderId : null;
+    const record = await makeFileRecord(new File([blob], name, { type: blob.type }), safeFolderId ? { folderId: safeFolderId } : {});
     await saveFile(record);
     setFiles((previous) => [record, ...previous]);
     return record;
@@ -927,11 +1097,13 @@ export default function App() {
     }
   }
 
-  async function shareApp() {
+  async function shareApp(customText, customUrl) {
     try {
+      const apkUrl = customUrl || 'https://github.com/harishsuresh121-dot/DOCVIEWER/releases/latest/download/docviewer.apk';
       const outcome = await shareText({
         title: 'DOCVIEWER',
-        text: t('share.text'),
+        text: customText || t('share.text'),
+        url: customText ? undefined : apkUrl,
       });
       if (outcome === 'copied') notify(t('toast.linkCopied'));
     } catch (error) {
@@ -1127,11 +1299,15 @@ export default function App() {
             return setStarred(targets, !allStarred);
           }}
           onBulkMove={requestMove}
+          onBulkCopy={(targets) => copyFilesToFolder(targets, targets[0]?.folderId || null)}
           onBulkTrash={trashFiles}
           onBulkRemoveRecent={(targets) => setRecentVisibility(targets, true)}
           onImport={() => allInput.current?.click()}
+          onImportToFolder={(fileList, folderId) => importFiles(fileList, { openFirst: false, folderId })}
+          onAddExistingToFolder={addExistingFilesToFolder}
           onNewFolder={createFolder}
           onRenameFolder={renameFolder}
+          onUpdateFolderMeta={updateFolderMeta}
           onDeleteFolder={deleteFolder}
           onBrowseAll={() => {
             setCategory('all');
@@ -1217,6 +1393,20 @@ export default function App() {
               onKeyDown={(event) => event.key === 'Enter' && submitCreateFolder()}
             />
           </label>
+          <div className="dv-folder-colors" role="radiogroup" aria-label="Folder color">
+            {FOLDER_COLORS.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                className={`dv-folder-swatch ${newFolderColor === c.id ? 'active' : ''}`}
+                style={{ '--swatch': c.hex }}
+                aria-label={c.label}
+                aria-checked={newFolderColor === c.id}
+                role="radio"
+                onClick={() => setNewFolderColor(c.id)}
+              />
+            ))}
+          </div>
           {newFolderError && <p role="alert" className="dv-tool-error">{newFolderError}</p>}
         </Sheet>
       )}
@@ -1261,8 +1451,10 @@ export default function App() {
                 onClick={() => moveTo(folder.id)}
               >
                 <span className="dv-move-choice">
-                  <FolderIcon size={19} />
-                  <strong>{folder.name}</strong>
+                  <span style={{ color: folderColorHex(folder.color), display: 'inline-flex' }}>
+                    <FolderIcon size={19} />
+                  </span>
+                  <strong>{getFolderPathString(folder.id, folders)}</strong>
                 </span>
               </button>
             ))}
@@ -1389,10 +1581,108 @@ export default function App() {
             key={workTool}
             tool={workTool}
             library={files}
+            folders={folders}
             onSave={saveOutput}
+            onOpenSaved={(record) => openFile(record)}
             onClose={() => setWorkTool(null)}
           />
         </Suspense>
+      )}
+      {incomingBatch && (
+        <Sheet
+          title={`Open shared documents (${incomingBatch.length})`}
+          subtitle="Select a document to open or save all supported files locally."
+          onClose={() => {
+            incomingBatch.forEach((d) => cleanupIncomingTemp(d));
+            setIncomingBatch(null);
+          }}
+        >
+          <div className="dv-incoming-list" style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 320, overflowY: 'auto', marginBottom: 12 }}>
+            {incomingBatch.map((item) => {
+              const ok = Boolean(item.ok && item._meta?.supported && !item.error);
+              return (
+                <div key={item._id} className="dv-work-file" style={{ padding: '8px 0' }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <strong style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {item._meta?.name || item.name || 'Document'}
+                    </strong>
+                    <small style={{ color: ok ? 'var(--muted)' : '#ff6b6b' }}>
+                      {ok
+                        ? `${(item._meta.ext || '').toUpperCase()} · ${formatSize(item.size || 0)}`
+                        : (item.error || `Unsupported format (${item._meta?.ext || 'unknown'})`)}
+                    </small>
+                  </div>
+                  {ok && (
+                    <button
+                      type="button"
+                      className="dv-secondary"
+                      style={{ minHeight: 36, padding: '6px 12px', flexShrink: 0 }}
+                      onClick={async () => {
+                        setBusy(t('busy.addingOne'));
+                        try {
+                          const file = await readIncomingAsFile(item);
+                          const existing = filesRef.current.find((f) => f.name === file.name && f.size === file.size);
+                          if (existing) {
+                            await openFile(existing);
+                          } else {
+                            const record = await makeFileRecord(file);
+                            await saveFile(record);
+                            setFiles((prev) => [record, ...prev]);
+                            await openFile(record);
+                          }
+                          setIncomingBatch(null);
+                        } catch (err) {
+                          notify(err?.message || 'Unable to open this document.');
+                        } finally {
+                          setBusy('');
+                          cleanupIncomingTemp(item);
+                        }
+                      }}
+                    >
+                      Open
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            className="dv-primary"
+            onClick={async () => {
+              const supported = incomingBatch.filter((i) => i.ok && i._meta?.supported && !i.error);
+              if (!supported.length) {
+                notify('No supported documents in this selection.');
+                return;
+              }
+              setBusy(t('busy.addingMany', { 0: supported.length }));
+              const added = [];
+              for (const item of supported) {
+                try {
+                  const file = await readIncomingAsFile(item);
+                  const existing = filesRef.current.find((f) => f.name === file.name && f.size === file.size);
+                  if (!existing) {
+                    const record = await makeFileRecord(file);
+                    await saveFile(record);
+                    added.push(record);
+                  }
+                } catch {
+                  /* skip unreadable entry */
+                } finally {
+                  cleanupIncomingTemp(item);
+                }
+              }
+              if (added.length) {
+                setFiles((prev) => [...added, ...prev]);
+                notify(t('toast.addedMany', { 0: added.length }));
+              }
+              setBusy('');
+              setIncomingBatch(null);
+            }}
+          >
+            Save all supported to My Files
+          </button>
+        </Sheet>
       )}
       {renameTarget && (
         <Sheet title={t('work.rename')} onClose={() => !renaming && setRenameTarget(null)}>

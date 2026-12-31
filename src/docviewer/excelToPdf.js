@@ -2,12 +2,13 @@
 // centralized embeddedPdfEngine (100% offline).
 // Emits REAL searchable, selectable PDF text with genuinely embedded /FontFile2 TTF
 // binaries (> 0 bytes), reads workbook fonts from xl/styles.xml, preserves gridlines,
-// merged cells, and original column widths / row heights.
+// merged cells, cell styles (fill/color/bold/italic/alignment), multi-line text wrap,
+// clickable hyperlinks, and original column widths / row heights.
 // Does NOT invent worksheet titles or page numbers unless explicitly requested!
 
 import * as XLSX from 'xlsx';
 import JSZip from 'jszip';
-import { createEmbeddedPdfDoc } from './embeddedPdfEngine.js';
+import { createEmbeddedPdfDoc, parseColorRgb } from './embeddedPdfEngine.js';
 
 async function readWorkbookDefaultFont(data) {
   try {
@@ -28,18 +29,38 @@ async function readWorkbookDefaultFont(data) {
   return 'Calibri';
 }
 
-async function clipTextToWidth(engine, text, fontFamily, bold, size, maxWidth) {
-  if (!text || maxWidth <= 2) return '';
-  if ((await engine.measureMixed(text, fontFamily, bold, false, size)) <= maxWidth) return text;
-  let lo = 0;
-  let hi = text.length;
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    const candidate = `${text.slice(0, mid)}...`;
-    if ((await engine.measureMixed(candidate, fontFamily, bold, false, size)) <= maxWidth) lo = mid;
-    else hi = mid - 1;
+function xlsxColorToRgb(colorObj, fallback = null) {
+  if (!colorObj || typeof colorObj !== 'object') return fallback;
+  const raw = String(colorObj.rgb || '').trim();
+  if (!raw) return fallback;
+  const hex = raw.length === 8 ? raw.slice(2) : raw;
+  return /^[0-9a-f]{6}$/i.test(hex) ? parseColorRgb(hex, fallback) : fallback;
+}
+
+async function wrapCellText(engine, rawText, fontFamily, bold, italic, size, maxWidth) {
+  const safeMax = Math.max(8, maxWidth);
+  const paragraphs = String(rawText || '').replace(/\r/g, '').split('\n');
+  const lines = [];
+  for (const para of paragraphs) {
+    const trimmed = para.trim();
+    if (!trimmed) {
+      lines.push('');
+      continue;
+    }
+    const words = trimmed.split(/\s+/);
+    let cur = '';
+    for (const word of words) {
+      const next = cur ? `${cur} ${word}` : word;
+      if (!cur || (await engine.measureMixed(next, fontFamily, bold, italic, size)) <= safeMax) {
+        cur = next;
+      } else {
+        lines.push(cur);
+        cur = word;
+      }
+    }
+    if (cur) lines.push(cur);
   }
-  return lo > 0 ? `${text.slice(0, lo)}...` : '';
+  return lines;
 }
 
 /**
@@ -63,7 +84,6 @@ export async function convertExcelToVectorPdf(data, options = {}) {
 
   const defaultFont = await readWorkbookDefaultFont(data);
 
-  // Determine initial page size from first sheet column count
   const firstRows = XLSX.utils.sheet_to_json(wb.Sheets[targetNames[0]], { header: 1, raw: false, defval: '' });
   const firstCols = Math.max(1, ...firstRows.map((r) => (Array.isArray(r) ? r.length : 1)));
   const firstLandscape = firstCols > 5;
@@ -76,6 +96,7 @@ export async function convertExcelToVectorPdf(data, options = {}) {
 
   let totalCells = 0;
   let totalRows = 0;
+  let totalLinks = 0;
 
   for (let si = 0; si < targetNames.length; si++) {
     const name = targetNames[si];
@@ -130,6 +151,7 @@ export async function convertExcelToVectorPdf(data, options = {}) {
     const metaRows = Array.isArray(ws['!rows']) ? ws['!rows'] : [];
     const fontSize = colCount > 10 ? 7 : colCount > 7 ? 8 : 9;
     const defaultRowH = Math.max(16, fontSize + 9);
+    const lineH = fontSize * 1.25;
 
     let y = margin;
 
@@ -148,49 +170,89 @@ export async function convertExcelToVectorPdf(data, options = {}) {
     if (!rows.length) continue;
 
     for (let r = 0; r < rows.length; r++) {
-      const rowH = metaRows[r]?.hpt > 0
+      if (metaRows[r]?.hidden) continue;
+      const baseRowH = metaRows[r]?.hpt > 0
         ? Math.max(14, metaRows[r].hpt)
         : metaRows[r]?.hpx > 0
           ? Math.max(14, metaRows[r].hpx * 0.75)
           : defaultRowH;
-
-      if (y + rowH > pageH - margin - (includePageNumbers ? 16 : 0)) {
-        engine.addPage(pageW, pageH);
-        y = margin;
-      }
       const row = Array.isArray(rows[r]) ? rows[r] : [];
       const isHeader = r === 0;
       totalRows += 1;
 
+      const prepared = [];
+      let rowH = baseRowH;
       for (let c = 0; c < colCount; c++) {
         const key = `${r}:${c}`;
         if (skipCells.has(key)) continue;
         const span = spanMap.get(key) || { rSpan: 1, cSpan: 1 };
         const cellW = colWidths.slice(c, Math.min(colCount, c + span.cSpan)).reduce((s, w) => s + w, 0);
-        const cellH = rowH * span.rSpan;
-        const x = colOffsets[c];
+        const addr = XLSX.utils.encode_cell({ r, c });
+        const cellObj = ws[addr];
+        const style = cellObj?.s || {};
+        const bold = style.font?.bold !== undefined ? Boolean(style.font.bold) : isHeader;
+        const italic = Boolean(style.font?.italic);
+        const fontFamily = style.font?.name || defaultFont;
+        const linkUrl = cellObj?.l?.Target && /^https?:|^mailto:|^tel:/i.test(cellObj.l.Target) ? cellObj.l.Target : null;
+        const textColor = linkUrl
+          ? [17, 85, 204]
+          : xlsxColorToRgb(style.font?.color, [20, 23, 28]);
+        const fill = xlsxColorToRgb(style.fill?.fgColor, isHeader ? [242, 245, 247] : null);
+        const align = style.alignment?.horizontal || (cellObj?.t === 'n' ? 'right' : 'left');
+
+        const rawText = String(row[c] ?? '').trim();
+        const wrapped = rawText
+          ? await wrapCellText(engine, rawText, fontFamily, bold, italic, fontSize, cellW - 8)
+          : [];
+        if (span.rSpan === 1 && wrapped.length > 1) {
+          rowH = Math.max(rowH, wrapped.length * lineH + 8);
+        }
+        prepared.push({ c, span, cellW, bold, italic, fontFamily, textColor, fill, align, linkUrl, rawText, wrapped });
+      }
+
+      if (y + rowH > pageH - margin - (includePageNumbers ? 16 : 0)) {
+        engine.addPage(pageW, pageH);
+        y = margin;
+      }
+
+      for (const cell of prepared) {
+        const cellH = rowH * cell.span.rSpan;
+        const x = colOffsets[cell.c];
         engine.drawRect({
           x,
           y,
-          width: cellW,
+          width: cell.cellW,
           height: cellH,
-          fill: isHeader ? [242, 245, 247] : null,
+          fill: cell.fill,
           border: [209, 214, 222],
           borderWidth: 0.5,
         });
-        const rawText = String(row[c] ?? '').replace(/[\r\n]+/g, ' ').trim();
-        if (rawText) {
+        if (cell.wrapped.length) {
           totalCells += 1;
-          const clipped = await clipTextToWidth(engine, rawText, defaultFont, isHeader, fontSize, cellW - 8);
-          if (clipped) {
-            await engine.drawText(clipped, {
-              x: x + 4,
-              y: y + (cellH + fontSize * 0.65) / 2,
-              size: fontSize,
-              fontFamily: defaultFont,
-              bold: isHeader,
-              color: [20, 23, 28],
-            });
+          let ty = y + Math.max(4, (cellH - cell.wrapped.length * lineH) / 2);
+          for (const line of cell.wrapped) {
+            if (line) {
+              const lw = await engine.measureMixed(line, cell.fontFamily, cell.bold, cell.italic, fontSize);
+              let tx = x + 4;
+              if (cell.align === 'center') tx = x + Math.max(4, (cell.cellW - lw) / 2);
+              else if (cell.align === 'right') tx = x + Math.max(4, cell.cellW - lw - 4);
+              await engine.drawText(line, {
+                x: tx,
+                y: ty + fontSize * 0.85,
+                size: fontSize,
+                fontFamily: cell.fontFamily,
+                bold: cell.bold,
+                italic: cell.italic,
+                underline: Boolean(cell.linkUrl),
+                color: cell.textColor,
+              });
+            }
+            ty += lineH;
+          }
+          if (cell.linkUrl) {
+            if (engine.drawLink({ x, y, width: cell.cellW, height: cellH, url: cell.linkUrl })) {
+              totalLinks += 1;
+            }
           }
         }
       }
@@ -225,6 +287,7 @@ export async function convertExcelToVectorPdf(data, options = {}) {
       sheets: targetNames.length,
       rows: totalRows,
       cells: totalCells,
+      hyperlinkCount: totalLinks,
       defaultFont,
     },
   };

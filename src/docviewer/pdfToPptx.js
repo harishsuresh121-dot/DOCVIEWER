@@ -119,12 +119,47 @@ function buildPicXml(id, rId, name, x, y, cx, cy) {
   </p:pic>`;
 }
 
-function buildSlideParts(analysis, pageWidth, pageHeight, pageImages = [], slideIndex = 1, zip = null) {
+function buildVectorRectXml(id, r) {
+  const geom = r.rounded ? 'roundRect' : 'rect';
+  const fillXml = r.fill && r.fill !== 'FFFFFF'
+    ? `<a:solidFill><a:srgbClr val="${escapeXml(r.fill)}"/></a:solidFill>`
+    : '<a:noFill/>';
+  const lineXml = r.stroke
+    ? `<a:ln w="${Math.max(6350, Math.round((r.strokeWidth || 1) * 12700))}"><a:solidFill><a:srgbClr val="${escapeXml(r.stroke)}"/></a:solidFill></a:ln>`
+    : '<a:ln><a:noFill/></a:ln>';
+  return `<p:sp>
+    <p:nvSpPr><p:cNvPr id="${id}" name="Shape ${id}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+    <p:spPr><a:xfrm><a:off x="${ptToEmu(r.x)}" y="${ptToEmu(r.y)}"/><a:ext cx="${ptToEmu(r.w)}" cy="${ptToEmu(r.h)}"/></a:xfrm><a:prstGeom prst="${geom}"><a:avLst/></a:prstGeom>${fillXml}${lineXml}</p:spPr>
+  </p:sp>`;
+}
+
+function buildSlideParts(analysis, pageWidth, pageHeight, pageImages = [], slideIndex = 1, zip = null, vectorData = null) {
   const shapes = [];
   const rels = [];
   let id = 2;
   let relIdx = 1;
   let lowestTextY = 48;
+
+  if (vectorData) {
+    if (vectorData.pageBorder) {
+      const pb = vectorData.pageBorder;
+      shapes.push(buildVectorRectXml(id++, {
+        x: pb.x ?? 20,
+        y: pb.y ?? 20,
+        w: pb.w ?? Math.max(100, pageWidth - 40),
+        h: pb.h ?? Math.max(100, pageHeight - 40),
+        stroke: pb.color || '111827',
+        strokeWidth: pb.width || 1,
+        fill: null,
+        rounded: false,
+      }));
+    }
+    for (const r of vectorData.rects || []) {
+      if (r.isPageBorder || r.w < 4 || r.h < 4) continue;
+      if (r.fill === 'FFFFFF' && !r.stroke) continue;
+      shapes.push(buildVectorRectXml(id++, r));
+    }
+  }
 
   for (const block of analysis.blocks) {
     if (block.type === 'table') {
@@ -161,6 +196,8 @@ function buildSlideParts(analysis, pageWidth, pageHeight, pageImages = [], slide
   }
 
   // Embed extracted PDF images as independent PowerPoint picture objects.
+  // When CTM placement coordinates { x, y, drawWidth, drawHeight } are present,
+  // place each image at its EXACT original coordinates (top-left logo, bottom-right signature, etc.).
   if (zip && Array.isArray(pageImages) && pageImages.length) {
     let imgCursorY = Math.min(pageHeight - 90, Math.max(48, lowestTextY + 12));
     const availW = Math.max(120, pageWidth - 96);
@@ -172,13 +209,25 @@ function buildSlideParts(analysis, pageWidth, pageHeight, pageImages = [], slide
       zip.file(`ppt/media/${mediaName}`, img.bytes);
       const rId = `rId${relIdx++}`;
       rels.push(`<Relationship Id="${rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/${mediaName}"/>`);
-      const scale = Math.min(1, availW / img.width, maxSingleH / img.height);
-      const drawW = Math.max(24, img.width * scale);
-      const drawH = Math.max(24, img.height * scale);
-      const drawX = Math.max(24, (pageWidth - drawW) / 2);
-      const drawY = Math.max(24, Math.min(pageHeight - drawH - 18, imgCursorY));
+      const hasExactBox = Number.isFinite(img.x) && Number.isFinite(img.y) && img.drawWidth > 0 && img.drawHeight > 0;
+      let drawX;
+      let drawY;
+      let drawW;
+      let drawH;
+      if (hasExactBox) {
+        drawX = Math.max(0, img.x);
+        drawY = Math.max(0, img.y);
+        drawW = Math.max(1, img.drawWidth);
+        drawH = Math.max(1, img.drawHeight);
+      } else {
+        const scale = Math.min(1, availW / img.width, maxSingleH / img.height);
+        drawW = Math.max(24, img.width * scale);
+        drawH = Math.max(24, img.height * scale);
+        drawX = Math.max(24, (pageWidth - drawW) / 2);
+        drawY = Math.max(24, Math.min(pageHeight - drawH - 18, imgCursorY));
+        imgCursorY += drawH + 10;
+      }
       shapes.push(buildPicXml(id++, rId, `Image ${i + 1}`, drawX, drawY, drawW, drawH));
-      imgCursorY += drawH + 10;
     }
   }
 
@@ -239,8 +288,10 @@ export async function buildPptxFromPdfPages(pages = []) {
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${presRels}</Relationships>`);
 
   pages.forEach((p, idx) => {
-    const analysis = analyzePdfPage(p.items || [], p.styles || {}, p.width || 720, p.height || 540);
-    const { slideXml, relsXml } = buildSlideParts(analysis, p.width || 720, p.height || 540, p.images || [], idx + 1, zip);
+    const pw = p.width || 720;
+    const ph = p.height || 540;
+    const analysis = analyzePdfPage(p.items || [], p.styles || {}, pw, ph, null, p.vectorData || null);
+    const { slideXml, relsXml } = buildSlideParts(analysis, pw, ph, p.images || [], idx + 1, zip, p.vectorData || null);
     zip.file(`ppt/slides/slide${idx + 1}.xml`, slideXml);
     if (relsXml) zip.file(`ppt/slides/_rels/slide${idx + 1}.xml.rels`, relsXml);
   });

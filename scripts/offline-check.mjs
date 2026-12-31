@@ -87,7 +87,7 @@ try {
     const toolError=await evaluate(`document.querySelector('.dv-tool-error')?.textContent`); if(toolError)console.log('TOOL ERROR',toolError);
     await click('.dv-workbench header button');
   }
-  for (const [name, selector] of [['sample.docx','.dv-office-frame'], ['sample.pptx','.pptx-preview-slide-wrapper'], ['sample.xlsx','.dv-sheet-preview table'], ['sample.html','iframe.dv-doc-preview']]) {
+  for (const [name, selector] of [['sample.docx','.dv-office-frame'], ['sample.pptx','.pptx-preview-slide-wrapper'], ['sample.xlsx','.dv-xlsx-viewer table'], ['sample.html','iframe.dv-doc-preview']]) {
     await upload('.dv-app > input[type=file]', [`${out}/${name}`]);
     await wait(`!!document.querySelector(${JSON.stringify(selector)})`);
     check(`${name} preview opens offline`, true);

@@ -1,4 +1,5 @@
 import JSZip from 'jszip';
+import { safeParseXml } from './xmlSanitize.js';
 
 /** Convert Open XML twips to PDF points (1 inch = 1440 twips = 72 pt). */
 export const twipsToPt = (twips) => (Number(twips) || 0) / 20;
@@ -12,7 +13,7 @@ export const twipsToPx = (twips) => ((Number(twips) || 0) / 1440) * 96;
  */
 export function extractDocxPageSpecs(xmlString) {
   if (!xmlString || typeof DOMParser === 'undefined') return [];
-  const doc = new DOMParser().parseFromString(xmlString, 'application/xml');
+  const doc = safeParseXml(xmlString);
   const body = doc.getElementsByTagNameNS('*', 'body')[0];
   if (!body) return [];
   const ns = body.namespaceURI;
@@ -110,7 +111,7 @@ export async function applyWordLayout(root, data, archive) {
   const zip = archive || await JSZip.loadAsync(data);
   const xml = await zip.file('word/document.xml')?.async('string');
   if (!xml) return;
-  const doc = new DOMParser().parseFromString(xml, 'application/xml');
+  const doc = safeParseXml(xml);
   const body = doc.getElementsByTagNameNS('*', 'body')[0];
   if (!body) return;
   const ns = body.namespaceURI;

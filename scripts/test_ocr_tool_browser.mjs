@@ -113,12 +113,17 @@ try {
   })()`);
   await wait(`document.querySelector('.dv-ocr-tool')`);
 
-  // Verify primary controls exist
+  // Verify primary controls exist (and camera capture / Take Photo is removed)
   const buttons = await ev(`[...document.querySelectorAll('.dv-ocr-tool button')].map(b => b.textContent.trim()).filter(Boolean)`);
-  for (const label of ['Take Photo', 'Choose Image', 'From My Files']) {
+  for (const label of ['Upload Image', 'From My Files']) {
     if (!buttons.some((b) => b.includes(label))) throw new Error(`Missing button: ${label}`);
   }
-  console.log('PASS: OCR tool UI opened with Take Photo, Choose Image, From My Files');
+  if (buttons.some((b) => /take photo|retake|camera/i.test(b))) {
+    throw new Error(`Camera button should be removed from OCR tool: ${buttons.join(', ')}`);
+  }
+  const hasCaptureInput = await ev(`Boolean(document.querySelector('.dv-ocr-tool input[capture]'))`);
+  if (hasCaptureInput) throw new Error('OCR tool should not include capture input');
+  console.log('PASS: OCR tool UI opened with Upload Image & From My Files only (no Take Photo/camera)');
 
   // Test 1: English OCR in real browser WASM
   await upload('[data-testid="ocr-file-input"]', [engPng]);

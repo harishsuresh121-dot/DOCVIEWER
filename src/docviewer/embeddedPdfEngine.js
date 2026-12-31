@@ -18,6 +18,8 @@ import {
   inspectFontBinary,
   resolveFontSpec,
 } from './fontEngine.js';
+import { normalizeSafeUrl } from './hyperlinks.js';
+import { applyShapedRunsToPdfLib, shapeComplexRun } from './pdfShapedText.js';
 
 /**
  * Strip unused unembedded standard Type1 fonts (F1..F14) that jsPDF pre-registers
@@ -26,7 +28,7 @@ import {
  * PyMuPDF's extract_font()[3] AND compressed PDF stream bytes) directly from the
  * final generated PDF.
  */
-async function finalizePdfAndMeasureFonts(pdfBytes) {
+async function finalizePdfAndMeasureFonts(pdfBytes, shapedOps = []) {
   const doc = await PDFDocument.load(pdfBytes);
   const context = doc.context;
   const pages = doc.getPages();
@@ -66,7 +68,7 @@ async function finalizePdfAndMeasureFonts(pdfBytes) {
     const keys = [...fontObj.keys()];
     for (const key of keys) {
       const keyName = key.decodeText ? key.decodeText() : String(key).replace(/^\//, '');
-      if (usedNames.size > 0 && !usedNames.has(keyName)) {
+      if ((usedNames.size > 0 || shapedOps.length > 0) && !usedNames.has(keyName) && !keyName.startsWith('HBF')) {
         fontObj.delete(key);
         continue;
       }
@@ -126,6 +128,12 @@ async function finalizePdfAndMeasureFonts(pdfBytes) {
     }
   }
 
+  // Append genuine HarfBuzz-shaped Type0 CIDFontType2 Indic runs + /ActualText
+  if (shapedOps.length > 0) {
+    const hbMeasured = applyShapedRunsToPdfLib(doc, shapedOps);
+    Object.assign(measuredFonts, hbMeasured);
+  }
+
   const savedBytes = await doc.save({ useObjectStreams: false });
   return { finalBytes: new Uint8Array(savedBytes), measuredFonts };
 }
@@ -133,8 +141,18 @@ async function finalizePdfAndMeasureFonts(pdfBytes) {
 const INDIC_SCRIPT_RUN_RE = /([\u0B80-\u0BFF]+(?:\s+[\u0B80-\u0BFF]+)*)|([\u0900-\u097F]+(?:\s+[\u0900-\u097F]+)*)|([\u0D00-\u0D7F]+(?:\s+[\u0D00-\u0D7F]+)*)|([\u0C00-\u0C7F]+(?:\s+[\u0C00-\u0C7F]+)*)|([\u0C80-\u0CFF]+(?:\s+[\u0C80-\u0CFF]+)*)/g;
 const CURRENCY_MATH_RE = /[\u20B9\u20AC\u00A3\u00B0\u00B1\u00D7\u00F7]/;
 
+const MAX_CACHED_FONTS = 24;
 const fontBase64Cache = new Map();
 const fontBytesCache = new Map();
+const fontValidationCache = new Map();
+
+function boundedSet(map, key, val) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  while (map.size > MAX_CACHED_FONTS) {
+    map.delete(map.keys().next().value);
+  }
+}
 
 function bytesToBase64(bytes) {
   if (typeof Buffer !== 'undefined' && typeof btoa === 'undefined') {
@@ -163,13 +181,15 @@ export async function loadFontBinary(fileName, fontLoader = null) {
   if (!info.valid) {
     throw new Error(`Invalid font binary "${fileName}": ${info.reason}`);
   }
-  fontBytesCache.set(fileName, bytes);
+  boundedSet(fontBytesCache, fileName, bytes);
+  boundedSet(fontValidationCache, `${fileName}:${bytes.length}`, info);
   return bytes;
 }
 
 export function clearFontBinaryCache() {
   fontBase64Cache.clear();
   fontBytesCache.clear();
+  fontValidationCache.clear();
 }
 
 export function splitScriptRuns(text) {
@@ -244,6 +264,7 @@ export async function createEmbeddedPdfDoc(options = {}) {
   let currentHeight = heightPt;
   const registeredVfs = new Set(); // `${pdfName}:${styleKey}`
   const ledger = new Map(); // `${requestedFamily}|${styleKey}` -> tracking record
+  const shapedOps = []; // HarfBuzz-shaped Type0 CIDFontType2 Indic vector runs
 
   const trackResolution = (spec, originalFileBytes, pageNum) => {
     const key = `${spec.requestedFamily}|${spec.styleKey}|${spec.resolvedFamily}`;
@@ -299,8 +320,13 @@ export async function createEmbeddedPdfDoc(options = {}) {
       bytes = await loadFontBinary(spec.fileName, fontLoader);
     }
 
-    // Re-verify embedding permission on raw binary before embedding.
-    const binInfo = inspectFontBinary(bytes);
+    // Reuse cached binary validation result so repeated font lookups skip full table parsing.
+    const valKey = `${spec.fileName}:${bytes.length}`;
+    let binInfo = fontValidationCache.get(valKey);
+    if (!binInfo) {
+      binInfo = inspectFontBinary(bytes);
+      if (binInfo.valid && spec.source !== 'imported') boundedSet(fontValidationCache, valKey, binInfo);
+    }
     if (!binInfo.valid) {
       throw new Error(`Font "${spec.fileName}" failed validation: ${binInfo.reason}`);
     }
@@ -324,7 +350,7 @@ export async function createEmbeddedPdfDoc(options = {}) {
       let b64 = fontBase64Cache.get(cacheKey);
       if (!b64) {
         b64 = bytesToBase64(bytes);
-        if (spec.source !== 'imported') fontBase64Cache.set(cacheKey, b64);
+        if (spec.source !== 'imported') boundedSet(fontBase64Cache, cacheKey, b64);
       }
       const vfsFile = `${variantPdfName}.ttf`;
       doc.addFileToVFS(vfsFile, b64);
@@ -345,6 +371,17 @@ export async function createEmbeddedPdfDoc(options = {}) {
   const measureMixed = async (text, requestedFamily, bold, italic, sizePt) => {
     let total = 0;
     for (const run of splitScriptRuns(text)) {
+      if (run.hbScript) {
+        const spec = resolveFontSpec(requestedFamily, bold, italic, { isTamil: run.tamil, scriptFont: run.scriptFont });
+        const bytes = spec.bytes || await loadFontBinary(spec.fileName, fontLoader);
+        try {
+          const shaped = await shapeComplexRun(bytes, run.text, spec.fileName, run.hbScript);
+          total += (shaped.totalAdvance / (shaped.upem || 1000)) * sizePt;
+          continue;
+        } catch {
+          /* Fall back to jsPDF width below if WASM unavailable. */
+        }
+      }
       const needsCurr = !run.tamil && !run.scriptFont && CURRENCY_MATH_RE.test(run.text);
       const lf = await ensureFont(requestedFamily, bold, italic, { isTamil: run.tamil, scriptFont: run.scriptFont, needsCurrency: needsCurr });
       total += measureSingle(run.text, lf, sizePt);
@@ -362,35 +399,91 @@ export async function createEmbeddedPdfDoc(options = {}) {
       italic = false,
       color = [0, 0, 0],
       underline = false,
+      doubleUnderline = false,
       strikethrough = false,
+      highlight = null,
+      vertAlign = null, // 'superscript' | 'subscript' | null
     } = opts;
     const str = String(text || '');
     if (!str) return 0;
 
+    const effSize = vertAlign === 'superscript' || vertAlign === 'subscript' ? Math.max(5, size * 0.65) : size;
+    const effY = vertAlign === 'superscript' ? y - size * 0.34 : vertAlign === 'subscript' ? y + size * 0.2 : y;
     const rgb = parseColorRgb(color);
-    doc.setTextColor(rgb[0], rgb[1], rgb[2]);
     let cursorX = x;
 
     for (const run of splitScriptRuns(str)) {
-      const needsCurr = !run.tamil && !run.scriptFont && CURRENCY_MATH_RE.test(run.text);
-      const lf = await ensureFont(fontFamily, bold, italic, { isTamil: run.tamil, scriptFont: run.scriptFont, needsCurrency: needsCurr });
-      doc.setFont(lf.pdfName, lf.styleKey);
-      doc.setFontSize(size);
-      doc.text(run.text, cursorX, y);
-      const rw = doc.getTextWidth(run.text);
-      if (underline && run.text.trim()) {
+      let rw = 0;
+      let drewShaped = false;
+      if (run.hbScript && run.text.trim()) {
+        const spec = resolveFontSpec(fontFamily, bold, italic, { isTamil: run.tamil, scriptFont: run.scriptFont });
+        const fontBytes = spec.bytes || await loadFontBinary(spec.fileName, fontLoader);
+        try {
+          const shaped = await shapeComplexRun(fontBytes, run.text, spec.fileName, run.hbScript);
+          if (shaped?.glyphs?.length) {
+            trackResolution({ ...spec, pdfName: spec.fileName.replace(/\.ttf$/i, '') }, fontBytes.length, currentPageNumber);
+            shapedOps.push({
+              pageNum: currentPageNumber,
+              x: cursorX,
+              yTop: effY,
+              size: effSize,
+              fontFileName: spec.fileName,
+              fontBytes,
+              color: rgb,
+              text: run.text,
+              script: run.hbScript,
+              shaped,
+            });
+            rw = (shaped.totalAdvance / (shaped.upem || 1000)) * effSize;
+            drewShaped = true;
+          }
+        } catch {
+          drewShaped = false;
+        }
+      }
+      if (!drewShaped) {
+        const needsCurr = !run.tamil && !run.scriptFont && CURRENCY_MATH_RE.test(run.text);
+        const lf = await ensureFont(fontFamily, bold, italic, { isTamil: run.tamil, scriptFont: run.scriptFont, needsCurrency: needsCurr });
+        doc.setFont(lf.pdfName, lf.styleKey);
+        doc.setFontSize(effSize);
+        rw = doc.getTextWidth(run.text);
+        if (highlight && rw > 0 && run.text.trim()) {
+          const hlRgb = parseColorRgb(highlight, [255, 255, 0]);
+          doc.setFillColor(hlRgb[0], hlRgb[1], hlRgb[2]);
+          doc.rect(cursorX, effY - effSize * 0.86, rw, effSize * 1.15, 'F');
+        }
+        doc.setTextColor(rgb[0], rgb[1], rgb[2]);
+        doc.text(run.text, cursorX, effY);
+      } else if (highlight && rw > 0 && run.text.trim()) {
+        const hlRgb = parseColorRgb(highlight, [255, 255, 0]);
+        doc.setFillColor(hlRgb[0], hlRgb[1], hlRgb[2]);
+        doc.rect(cursorX, effY - effSize * 0.86, rw, effSize * 1.15, 'F');
+      }
+      if ((underline || doubleUnderline) && run.text.trim()) {
         doc.setDrawColor(rgb[0], rgb[1], rgb[2]);
-        doc.setLineWidth(Math.max(0.5, size * 0.06));
-        doc.line(cursorX, y + 1.5, cursorX + rw, y + 1.5);
+        const lw = Math.max(0.5, effSize * 0.06);
+        doc.setLineWidth(lw);
+        doc.line(cursorX, effY + 1.5, cursorX + rw, effY + 1.5);
+        if (doubleUnderline) {
+          doc.line(cursorX, effY + 1.5 + lw * 2.2, cursorX + rw, effY + 1.5 + lw * 2.2);
+        }
       }
       if (strikethrough && run.text.trim()) {
         doc.setDrawColor(rgb[0], rgb[1], rgb[2]);
-        doc.setLineWidth(Math.max(0.5, size * 0.06));
-        doc.line(cursorX, y - size * 0.3, cursorX + rw, y - size * 0.3);
+        doc.setLineWidth(Math.max(0.5, effSize * 0.06));
+        doc.line(cursorX, effY - effSize * 0.3, cursorX + rw, effY - effSize * 0.3);
       }
       cursorX += rw;
     }
     return cursorX - x;
+  };
+
+  const drawLink = ({ x, y, width, height, url }) => {
+    if (!url || width <= 0 || height <= 0) return false;
+    const check = normalizeSafeUrl(String(url));
+    if (!check.ok || !check.url) return false;
+    doc.link(x, y, width, height, { url: check.url });
+    return true;
   };
 
   const drawRect = ({ x, y, width, height, fill = null, border = null, borderWidth = 0.75 }) => {
@@ -493,7 +586,7 @@ export async function createEmbeddedPdfDoc(options = {}) {
     let finalBytes = new Uint8Array(rawBuffer);
     let measuredFonts = {};
     try {
-      const finalized = await finalizePdfAndMeasureFonts(finalBytes);
+      const finalized = await finalizePdfAndMeasureFonts(finalBytes, shapedOps);
       finalBytes = finalized.finalBytes;
       measuredFonts = finalized.measuredFonts;
     } catch {
@@ -515,6 +608,7 @@ export async function createEmbeddedPdfDoc(options = {}) {
     measureSingle,
     measureMixed,
     drawText,
+    drawLink,
     drawRect,
     drawLine,
     drawImage,

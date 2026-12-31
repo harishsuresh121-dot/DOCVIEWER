@@ -9,6 +9,7 @@ import AppLogo, { APP_LOGOS, DEFAULT_APP_LOGO } from './AppLogo';
 import { formatDate, formatSize, getScanCrop, setScanCrop, TYPE_LABEL } from './store';
 import { toolCtaKey } from './tools';
 import { LANGUAGES, useI18n } from './i18n';
+import { openSystemAppSettings, REGISTERED_FORMAT_LABELS } from './incomingFiles';
 import { drafts, debounce } from './drafts';
 
 export function Sheet({ title, subtitle, onClose, children, footer, wide = false }) {
@@ -280,9 +281,33 @@ export function InfoSheet({ kind, onClose, onOpenFiles, notify, theme = 'dark', 
           </p>
         ))}
         {kind === 'defaultReader' && (
-          <button className="dv-primary" onClick={onOpenFiles}>
-            {t('default.openManager')}
-          </button>
+          <>
+            <div className="dv-sheet-note" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 6 }}>
+              <strong>Registered document formats</strong>
+              <span style={{ fontSize: 12, lineHeight: 1.5 }}>
+                {REGISTERED_FORMAT_LABELS.join(' · ')}
+              </span>
+            </div>
+            <p className="dv-sheet-text" style={{ fontSize: 12.5, lineHeight: 1.5 }}>
+              <strong>How to set as default on Android:</strong> Tap a supported file in your file manager, downloads, or messaging app, choose <strong>DOCVIEWER</strong>, then select <strong>Always</strong> (or <strong>Just once</strong>). If another app opens automatically, tap <em>Open System App Settings</em> below or clear defaults in that app&apos;s App Info screen.
+            </p>
+            <p className="dv-sheet-text" style={{ fontSize: 12, opacity: 0.78, lineHeight: 1.45 }}>
+              Note: System default choices (&ldquo;Just once&rdquo; / &ldquo;Always&rdquo;) are controlled by Android and vary by device manufacturer. Unsupported formats (.odt, .ods, .odp, .epub, .tiff) are intentionally not registered.
+            </p>
+            <button
+              type="button"
+              className="dv-primary"
+              onClick={async () => {
+                const opened = await openSystemAppSettings();
+                if (!opened) onOpenFiles();
+              }}
+            >
+              Open System App Settings
+            </button>
+            <button type="button" className="dv-secondary" onClick={onOpenFiles}>
+              {t('default.openManager')}
+            </button>
+          </>
         )}
         {kind === 'privacy' && (
           <div className="dv-sheet-note">
